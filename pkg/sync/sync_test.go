@@ -2,10 +2,14 @@ package sync
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
+
+	pbconstant "github.com/PaperMan11/goim/pkg/protocol/constant"
+	pbsdk "github.com/PaperMan11/goim/pkg/protocol/sdkws"
 
 	"github.com/PaperMan11/goim-sdk-core/pkg/events"
 	"github.com/PaperMan11/goim-sdk-core/pkg/logger"
@@ -371,6 +375,68 @@ func TestSeqSync_GapPull(t *testing.T) {
 	// 事件
 	if got := drainEvents(chans[0], 5); got != 1 {
 		t.Errorf("EventSeqSynced count = %d, want 1", got)
+	}
+}
+
+// TestSeqSync_StateNotificationNotStored 服务端把 2101/2102 落在聊天会话后，
+// 补拉时只应用 tips：通知本身不入消息缓存，但游标照常推进、撤回状态生效。
+func TestSeqSync_StateNotificationNotStored(t *testing.T) {
+	detail, err := json.Marshal(&pbsdk.RevokeMsgTips{
+		ClientMsgID:    "cm1",
+		RevokeTime:     1000,
+		Seq:            1,
+		ConversationID: "si_a_b",
+		RevokerUserID:  "a",
+	})
+	if err != nil {
+		t.Fatalf("marshal tips: %v", err)
+	}
+	content, err := json.Marshal(map[string]string{"detail": string(detail)})
+	if err != nil {
+		t.Fatalf("marshal notification elem: %v", err)
+	}
+
+	msg := &mockMsgSource{
+		newestMax: map[string]int64{"si_a_b": 2},
+		newestMin: map[string]int64{"si_a_b": 1},
+		results: map[string]*model.PullMsgsResult{
+			"si_a_b": {Msgs: []*model.MsgData{
+				{ConversationID: "si_a_b", Seq: 1, ClientMsgID: "cm1", ContentType: 101},
+				{ConversationID: "si_a_b", Seq: 2, ClientMsgID: "cm-tip",
+					ContentType: pbconstant.MsgRevokeNotification, Content: string(content)},
+			}},
+		},
+	}
+	stor := storage.NewMemoryStorage()
+	bus, chans := newTestBus(t, events.EventRevokeMsg)
+
+	engine := NewSeqSyncEngine(msg, stor, testOwner, bus, &logger.NopLogger{}, nil)
+	if err := engine.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
+	// 2101 通知本身不入消息缓存，仅保留被撤回的原消息
+	msgs, err := stor.ListMsgsByConversation(testOwner, "si_a_b")
+	if err != nil {
+		t.Fatalf("ListMsgsByConversation: %v", err)
+	}
+	if len(msgs) != 1 || msgs[0].Seq != 1 {
+		t.Fatalf("cached msgs = %+v, want only seq=1", msgs)
+	}
+	if msgs[0].Status != model.MsgStatusRevoked {
+		t.Errorf("seq=1 status = %d, want %d", msgs[0].Status, model.MsgStatusRevoked)
+	}
+
+	// 游标必须越过通知所在的 seq，否则每轮同步都会重复补拉
+	maxSeqs, _, err := stor.GetMaxSeqs(testOwner)
+	if err != nil {
+		t.Fatalf("GetMaxSeqs: %v", err)
+	}
+	if maxSeqs["si_a_b"] != 2 {
+		t.Errorf("maxSeq = %d, want 2", maxSeqs["si_a_b"])
+	}
+	if got := drainEvents(chans[0], 5); got != 1 {
+		t.Errorf("EventRevokeMsg count = %d, want 1", got)
 	}
 }
 

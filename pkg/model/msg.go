@@ -1,5 +1,34 @@
 package model
 
+import pbconstant "github.com/PaperMan11/goim/pkg/protocol/constant"
+
+// IsStateChangeNotification 撤回/删除通知（2101/2102）是状态变更指令而非真实消息。
+// 服务端自 2026-11-28 起不再为这类通知建独立 n_ 会话，而是与普通消息一同落在聊天
+// 会话并占用其 seq，因此推送与 seq 补拉两条路径都会直接收到它们。客户端只应把
+// tips 应用到已有消息，不做消息落库——落库会污染历史、摘要与未读数。
+func IsStateChangeNotification(contentType int32) bool {
+	return contentType == pbconstant.MsgRevokeNotification ||
+		contentType == pbconstant.DeleteMsgsNotification
+}
+
+// IsStorablePushMsg 推送消息是否应写入本地消息缓存（作为聊天历史展示）。
+//
+// 服务端按可靠性级别把「是否落库」写在 Options["history"]（msgdispatcher
+// buildMessageOptions）：好友增删、群资料/成员变更等 Reliable* 通知为 true，
+// 需要展示；好友申请/审批、资料更新、已读回执、会话变更等实时信号为 false，
+// 只触发缓存刷新与事件，不应进入会话历史，也不占 seq。
+// 撤回/删除（2101/2102）虽是 history=true，但只应用 tips，不入缓存。
+// 缺省（无 Options 的旧数据/老服务端）按可落库处理。
+func IsStorablePushMsg(m *MsgData) bool {
+	if m == nil || IsStateChangeNotification(m.ContentType) {
+		return false
+	}
+	if v, ok := m.Options[pbconstant.IsHistory]; ok {
+		return v
+	}
+	return true
+}
+
 // MsgData 完整消息数据（字段与 JSON tag 对齐服务端 sdkws.MsgData）
 type MsgData struct {
 	SendID           string `json:"sendID,omitempty"`

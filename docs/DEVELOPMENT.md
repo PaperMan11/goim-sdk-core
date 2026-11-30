@@ -1,4 +1,4 @@
-﻿# goim-sdk-core 开发文档
+﻿﻿﻿﻿# goim-sdk-core 开发文档
 
 > GoIM Server SDK 核心库 — 多平台 SDK 的统一底座
 > Module: `github.com/PaperMan11/goim-sdk-core`
@@ -193,7 +193,8 @@ Connect(ctx):
 
 运行时增量（Phase 4.6）:
   WS 2001 推送 → persistPushMsg 入库 → 派发 EventNewMsg（收到事件即落库完成）
-  推送不推进游标（推送可丢/乱序，游标仅由 gap 拉取推进）
+  推送连续推进游标：seq == 本地游标+1 时原子推进并落盘（下次同步不再重拉该段）；
+  有缺口（seq > 游标+1）不推进，触发一次轻量 seq 补拉把缺口补齐
 
 实体版本同步（EntitySyncEngine，pkg/sync/entity.go）:
   好友/黑名单/群/群成员/会话 五类，version + versionID 游标增量，
@@ -753,20 +754,22 @@ pkg/storage/
 
 ```
 初始化（登录后 / 重连后）:
-  1. NewestSeq(WS 1001) → 服务端 maxSeq/minSeq（按会话，含每个聊天会话对应的 n_ 通知会话）
+  1. NewestSeq(WS 1001) → 服务端 maxSeq/minSeq（按会话）
   2. 与 Storage.local_seqs 对比 → 缺口 = [localMax+1, serverMax]
   3. gap > 0 → PullMsgBySeqList(WS 1002) 分批拉取（每批 ≤100 seq）
      → 合并响应中的 msgs 与 notificationMsgs → messages 表 upsert
+     （2101/2102 tips 不入 messages 表，只取出用于下一步应用）
      → local_seqs 逐批落盘（commit-last：游标写在入库后，
        失败重试只重拉未完成批次/会话）
-  4. n_ 通知会话中的 2101/2102 tips → 解析后按 tips 的原会话 ID 就地标记撤回/删除，
-     并发布 EventRevokeMsg / EventDeleteMsgs（服务端已把通知移出聊天会话 seq）
+  4. 2101/2102 tips → 解析后按 tips 的原会话 ID 就地标记撤回/删除，
+     并发布 EventRevokeMsg / EventDeleteMsgs
+     （服务端已把这类通知与普通消息一同落在聊天会话并占用其 seq）
   5. 单会话失败不中断其余会话（错误聚合返回）；全部成功才 Publish(EventSeqSynced)
 
 运行时:
   WS 2001 推送 MsgData → seq > localMax → 直接入库 + local_seqs 前移
   （EventNewMsg 由 PushHandler 派发，Phase 4 已做；引擎只管持久化与游标）
-  2101/2102 推送 → 按 tips 就地更新，不产生新消息气泡
+  2101/2102 推送 → 按 tips 就地更新，不入消息缓存、不产生新消息气泡
 
 重连后:
   OnReconnected → 重新走初始化流程做 gap 拉取（不再整库丢弃，§3.D 旧方案废弃）
@@ -813,7 +816,7 @@ pkg/storage/
 | Login 成功（WS Connect 后） | Phase 4.6 起与同步解耦：Login 成功即返回 + EventLoginSuccess；后台 goroutine 执行 SeqSync + EntitySyncAll，进度经 EventSyncStart/Finish/Failed + SyncState() 暴露 | ✅（4.6 调整） |
 | Reconnect（OnReconnected） | 异步重跑 runSyncFlow：SeqSync gap 拉取 + 五类实体带游标增量（通常 0 或小增量），失败仅 warn | ✅ |
 | Logout | 默认仅 Disconnect + TokenStore.Delete（本地数据保留，下次登录走游标增量）；clearData=true 时额外 Storage.Clear(owner)（共享设备隐私/注销场景，下次登录 full 重拉） | ✅ |
-| WS 2001 推送消息 | persistPushMsg 落库后派发 EventNewMsg（收到事件即落库完成）；**推送不推进游标**（推送可丢/乱序，游标仅由 gap 拉取推进） | ✅ Phase 4.6（E2.8 验证） |
+| WS 2001 推送消息 | persistPushMsg 落库后**连续推进游标**（seq == 游标+1），再派发 EventNewMsg（收到事件即落库且游标已落盘）；不连续时游标不动并触发轻量 seq 补拉。可展示的系统通知（Options["history"]=true，如好友增删/群成员进出）走同一路径：落库 + 摘要 + 推进游标 + 派发 EventNewMsg | ✅ Phase 4.6（E2.8 验证） |
 | WS 实体 Tips（群变更/好友变更等 2001 Tips） | 通知触发定向实体增量：仅拉对应类别，~500ms 防抖合并，与后台同步 syncRunMu 互斥 | ✅ Phase 4.6（E3.10 验证） |
 
 #### 4.5.6 完成判定 + 交付物（✅ 全部达成）
@@ -844,7 +847,7 @@ build / vet / 全量 go test ./pkg/... 全绿（含修复 hash 包缺失 test.tx
 | SyncState + 同步事件 | `SyncState()` 查询：None → Syncing → Synced / Failed；新增 EventSyncStart / EventSyncFinish / EventSyncFailed 及对应 On* 回调 |
 | 同步轮次守卫 | syncGen 递增：登出/重连/被踢取消在途旧轮次，旧轮 goroutine 不发事件、不覆盖状态 |
 | syncRunMu 互斥 | 后台全量同步与通知触发的定向增量串行执行；30s 超时预算在拿锁后才起算 |
-| 推送路径落库 | handleMessagePush 先 persistPushMsg 再派发 EventNewMsg；**推送不推进游标**（推送可丢/乱序，游标仅由 gap 拉取推进） |
+| 推送路径落库 | handleMessagePush 先 persistPushMsg（通知先应用 tips）再推进游标，最后派发 EventNewMsg；**连续才推进**，缺口不推进并触发轻量 seq 补拉 |
 | 通知触发定向增量 | 实体类 Tips（1201-1210/1501-1515/1303 等）→ ~500ms 防抖合并 → 仅拉对应实体类别增量（E3.10） |
 | 通知缓存应用修复 | 撤回/删除/已读优先用 tips 携带的原会话 ID，禁用通知信封自身的 n_ 前缀会话 ID（E3 缺陷修复） |
 | 撤回/删除离线补拉 | 服务端 `GetMaxSeq` 含 `n_` 通知会话；`PullMsgBySeq` 合并 `notificationMsgs`；同步入库后应用 tips 并发布事件（2026-11-27） |
@@ -887,7 +890,7 @@ build / vet / 全量 go test ./pkg/... 全绿（含修复 hash 包缺失 test.tx
 |------|------|------|
 | E0 冒烟 | admin token / 注册用户 / 登录全链路（含五类实体同步）/ 错误凭证 | ✅ 2026-10-28 |
 | E1 认证与连接 | LoginWithToken / 重复 Login（syncGen 取消旧轮）/ TokenProvider 续期 | ✅ |
-| E2 消息链路 | 单聊/群聊发送、离线 SeqSync 补齐、NewestSeq/PullMsgBySeq、历史落库、双路径持久化、推送落库不推游标 | ✅ 2026-11-03 |
+| E2 消息链路 | 单聊/群聊发送、离线 SeqSync 补齐、NewestSeq/PullMsgBySeq、历史落库、双路径持久化、推送落库+连续推进游标 | ✅ 2026-11-03 |
 | E3 推送事件 | 2001 通知分流（撤回/删除/已读/好友/群/用户资料/在线状态/未映射兜底）、通知触发实体增量 | ✅ 2026-11-04 |
 | E4 五类实体增量 | 增量/全量回退/IDHash 校验；E4.5 用户态 SetConversation 切换（R16 闭环） | ✅ 2026-11-06 / 2026-11-11 |
 | E5 异常与重连 | 杀服自动重连重同步、离线窗口补齐、多端互踢、心跳保活、断网恢复、重连窗口发消息、HTTP 5xx 退避 | ✅ 2026-11-06 |

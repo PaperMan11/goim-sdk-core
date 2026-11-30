@@ -105,7 +105,7 @@ graph TB
 
 重同步链路：transport 重连回调 → `startBackgroundSync`（新一轮，取消旧轮）→ 同一后台链路 `[Data-backed]`。
 
-实时链路：2001 推送 → `persistPushMsg` 入库（不推进游标）→ 消息类通知改缓存 / 实体类通知走去抖旁路 `[Data-backed]`。撤回/删除通知（2101/2102）落在独立通知会话 `n_`，聊天会话 seq 不推进；离线期间错过的 tips 由后台同步下拉 `n_` 补齐。推送与 gap 拉取共用 upsert 幂等路径，两条链路并发无一致性问题 `[Expert judgment]`（依据：`pkg/storage` UpsertMsgs 按 (owner, client_msg_id) 主键幂等）。
+实时链路：2001 推送 → `persistPushMsg` 入库（仅 `Options["history"]=true` 的可展示消息，含好友增删/群成员进出等系统通知）→ 连续时 `advancePushSeq` 推进游标（缺口不推进并触发轻量 seq 补拉）→ 可展示消息派发 `EventNewMsg`（聊天框统一入口）并更新会话摘要；tips 类通知另行派发专属事件。撤回/删除通知（2101/2102）与普通消息同落在聊天会话，只应用 tips、不入消息缓存，游标按同一连续性规则推进。推送与 gap 拉取共用 upsert 幂等路径，两条链路并发无一致性问题 `[Expert judgment]`（依据：`pkg/storage` UpsertMsgs 按 (owner, client_msg_id) 主键幂等，KeyMaxSeqs 整表写入前与存储现值取 max）。
 
 ### 2.4 技术选型与理由
 
@@ -149,9 +149,9 @@ graph TB
 
 | 要素 | 内容 |
 |---|---|
-| 职责 | 按会话对比服务端与本地 seq 游标，分批拉取缺口消息入库并推进游标；通知会话（`n_`）的 2101/2102 tips 入库后就地应用撤回/删除 |
+| 职责 | 按会话对比服务端与本地 seq 游标，分批拉取缺口消息入库并推进游标；聊天会话中的 2101/2102 tips 就地应用撤回/删除（不入消息缓存） |
 | 输入 | ctx、owner；经 MsgSource 接口访问 NewestSeq（WS 1001）/ PullMsgBySeq（WS 1002） |
-| 输出 | 缺口消息入库、seq 游标前移、`n_` tips 应用撤回/删除并发布 EventRevokeMsg/EventDeleteMsgs、EventSeqSynced（全部会话成功时） |
+| 输出 | 缺口消息入库、seq 游标前移、2101/2102 tips 应用撤回/删除并发布 EventRevokeMsg/EventDeleteMsgs、EventSeqSynced（全部会话成功时） |
 | 依赖 | MsgSource 最小接口、storage 读写、eventbus |
 | 边界 | 会话级失败隔离：单会话失败记录错误继续其余会话；不做实体同步 |
 
@@ -176,7 +176,7 @@ graph TB
 | 依赖 | syncRunMu（与后台同步互斥）、EntitySyncEngine.SyncKinds |
 | 边界 | 不改 SyncState、不发 Sync 生命周期事件；失败仅告警，由游标增量最终收敛 |
 
-消息类通知（2101/2102/2200）走 `applyMsgCache` 直接改写消息缓存，与实体旁路无关 `[Data-backed]`。撤回/删除 tips 由服务端持久化在独立通知会话 `n_<会话>`；实时推送与离线同步（`PullMsgBySeq` 合并 `NotificationMsgs`）两条路径最终都调用 `applyNotificationMsgs`/`applyMsgCache`，按 tips 携带的原会话 ID 就地更新，不新增消息气泡。
+消息类通知（2101/2102/2200）走 `applyMsgCache` 直接改写消息缓存，与实体旁路无关 `[Data-backed]`。服务端 2026-11-28 起不再为 2101/2102 建独立通知会话，tips 与普通消息一样落在聊天会话并占用其 seq；SDK 在补拉/推送两条路径上都会把这类消息从"入库消息"中过滤掉（`isStateChangeNotification`），只按 tips 携带的原会话 ID 就地更新（`applyNotificationMsgs`/`applyMsgCache`），不产生消息气泡、不计未读。
 
 ### 3.6 存储层游标
 
@@ -186,7 +186,7 @@ graph TB
 | 输入 | 引擎与推送链路的写请求 |
 | 输出 | 重启后增量恢复的依据（E6.1） |
 | 依赖 | SQLite / Memory 实现 |
-| 边界 | 推送写入不推进任何游标——游标只由引擎推进，防止推送丢失导致跳号 `[Data-backed]` |
+| 边界 | 推送只在 seq 连续（seq == 游标+1）时推进游标；有缺口不推进并触发轻量 seq 补拉，保证不跳号 `[Data-backed]` |
 
 ---
 
@@ -296,9 +296,9 @@ sequenceDiagram
 | syncRunMu 互斥 | runSyncFlow / runEntitySyncDebounced | 后台同步与通知旁路并发拉取同一增量段 |
 | mu（RWMutex） | syncState/syncGen/syncCancel/loggedIn/userID | 状态字段并发安全；SyncState() 走 RLock 非阻塞 |
 | 游标幂等 commit-last | SeqSync 每批落盘 + upsert 主键幂等 | 风暴/失败/重试只补未完成部分，不重复全量 |
-| 推送不推游标 | persistPushMsg | 推送丢失/乱序时缺口仍由引擎补齐，不跳号 |
+| 推送连续推进游标 | persistPushMsg + advancePushSeq | 连续消息直接推进（下次同步不重拉）；缺口不推进、触发轻量 seq 补拉，不跳号 |
 
-一致性模型为最终一致 `[Expert judgment]`：同步期间推送实时入库、游标由后台轮推进，二者路径幂等兼容；任何中断（取消/失败/登出）后，收敛路径唯一——下次 startBackgroundSync 从持久化游标续传。
+一致性模型为最终一致 `[Expert judgment]`：同步期间推送实时入库并连续推进游标（整表写入前与存储现值取 max 合并，游标只增不减），二者路径幂等兼容；任何中断（取消/失败/登出）后，收敛路径唯一——下次 startBackgroundSync 从持久化游标续传。
 
 ### 6.1 后台同步与通知旁路的串行交互
 

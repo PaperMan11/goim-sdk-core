@@ -11,9 +11,10 @@ import (
 	"github.com/PaperMan11/goim-sdk-core/pkg/utils/eventbus"
 )
 
-// NotificationConversationIDPrefix 服务端系统通知（ContentType>=1000）的会话归属前缀：
-// 通知消息不进业务会话（si_/群会话），而是归属到 n_<userA>_<userB> 独立通知会话。
-// 通知会话不在 SeqSync 游标体系内、对宿主无业务意义（测试计划 R13），
+// NotificationConversationIDPrefix 历史遗留的通知会话前缀：早期服务端把系统通知
+// （ContentType>=1000）投递到 n_<userA>_<userB> 独立通知会话。现在推送信封与落库
+// 已统一使用聊天视角会话 ID，n_ 仅用于兼容旧服务端/旧数据；
+// 这类会话不在 SeqSync 游标体系内、对宿主无业务意义（测试计划 R13），
 // 列表与同步入口统一过滤，不暴露给宿主；显式点名查询（GetConversation 等）不拦截
 const NotificationConversationIDPrefix = "n_"
 

@@ -116,6 +116,60 @@ func (s *SQLiteStorage) SetMaxSeqs(owner string, maxSeqs, minSeqs map[string]int
 	return nil
 }
 
+func (s *SQLiteStorage) AdvanceMaxSeq(owner, conversationID string, seq int64) (int64, bool, error) {
+	if conversationID == "" || seq <= 0 {
+		return 0, false, nil
+	}
+	var prev int64
+	advanced := false
+	// 事务内读改写：与 SetMaxSeqs（同步引擎整表写入）互斥，避免相互覆盖
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var row LocalSeq
+		err := tx.Where("owner_user_id = ?", owner).First(&row).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("storage: advance max seq, read: %w", err)
+		}
+		maxSeqs, minSeqs := map[string]int64{}, map[string]int64{}
+		if row.MaxSeqsJSON != "" {
+			if err := jsonUnmarshal(row.MaxSeqsJSON, &maxSeqs); err != nil {
+				return fmt.Errorf("storage: advance max seq, max json: %w", err)
+			}
+		}
+		if row.MinSeqsJSON != "" {
+			if err := jsonUnmarshal(row.MinSeqsJSON, &minSeqs); err != nil {
+				return fmt.Errorf("storage: advance max seq, min json: %w", err)
+			}
+		}
+		prev = maxSeqs[conversationID]
+		if seq != prev+1 {
+			return nil
+		}
+		maxSeqs[conversationID] = seq
+		maxJSON, err := jsonMarshal(maxSeqs)
+		if err != nil {
+			return fmt.Errorf("storage: advance max seq, marshal: %w", err)
+		}
+		minJSON := row.MinSeqsJSON
+		if len(minSeqs) > 0 {
+			b, err := jsonMarshal(minSeqs)
+			if err != nil {
+				return fmt.Errorf("storage: advance max seq, marshal min: %w", err)
+			}
+			minJSON = string(b)
+		}
+		next := &LocalSeq{OwnerUserID: owner, MaxSeqsJSON: string(maxJSON), MinSeqsJSON: minJSON}
+		if err := tx.Save(next).Error; err != nil {
+			return fmt.Errorf("storage: advance max seq, write: %w", err)
+		}
+		advanced = true
+		return nil
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	return prev, advanced, nil
+}
+
 func (s *SQLiteStorage) GetVersion(owner, entity string) (string, uint64, error) {
 	var row Version
 	err := s.db.Where("owner_user_id = ? AND entity = ?", owner, entity).First(&row).Error

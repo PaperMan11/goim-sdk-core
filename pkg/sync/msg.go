@@ -99,8 +99,24 @@ func (e *SeqSyncEngine) Sync(ctx context.Context) error {
 		localMin = map[string]int64{}
 	}
 
-	// saveCursor 渐进落盘：每批消息入库后调用；失败重试从已持久化游标续拉
+	// saveCursor 渐进落盘：每批消息入库后调用；失败重试从已持久化游标续拉。
+	// 写入前与存储现值合并（游标只增不减）：WS 推送路径会并发地按连续 seq
+	// 原子推进游标，整表覆盖写会让它倒退，下次同步又白拉一段已入库的消息。
 	saveCursor := func() error {
+		storedMax, storedMin, err := e.stor.GetMaxSeqs(e.owner)
+		if err != nil {
+			return fmt.Errorf("sync: get local seqs: %w", err)
+		}
+		for convID, v := range storedMax {
+			if v > localMax[convID] {
+				localMax[convID] = v
+			}
+		}
+		for convID, v := range storedMin {
+			if v > localMin[convID] {
+				localMin[convID] = v
+			}
+		}
 		if err := e.stor.SetMaxSeqs(e.owner, localMax, localMin); err != nil {
 			return fmt.Errorf("sync: set local seqs: %w", err)
 		}
@@ -170,7 +186,7 @@ func (e *SeqSyncEngine) Sync(ctx context.Context) error {
 				// 缺口留待下次同步重试（幂等）
 				break
 			}
-			if err := e.stor.UpsertMsgs(e.owner, pr.Msgs); err != nil {
+			if err := e.stor.UpsertMsgs(e.owner, storableMsgs(pr.Msgs)); err != nil {
 				errs = append(errs, fmt.Errorf("sync: upsert msgs %s: %w", convID, err))
 				break
 			}
@@ -272,7 +288,7 @@ func (e *SeqSyncEngine) fillHole(ctx context.Context, convID string, got map[int
 		if pr == nil || len(pr.Msgs) == 0 {
 			continue
 		}
-		if err := e.stor.UpsertMsgs(e.owner, pr.Msgs); err != nil {
+		if err := e.stor.UpsertMsgs(e.owner, storableMsgs(pr.Msgs)); err != nil {
 			return hole, err
 		}
 		e.applyNotificationMsgs(convID, pr.Msgs, affected)
@@ -297,9 +313,24 @@ func firstHole(got map[int64]struct{}, begin, end int64) int64 {
 	return 0
 }
 
-// applyNotificationMsgs 把同步补拉到的通知会话消息应用到本地缓存。
-// 通知会话（n_）里的撤回/删除 tips 是持久化的状态变更，游标推进本身不会改变
-// 聊天消息状态，必须在入库后补做标记并向上层发布事件，否则掉线期间错过的撤回会一直生效。
+// storableMsgs 过滤状态变更通知，只返回可落入本地消息缓存的真实消息。
+// 这类通知只承载"改写/删除已有消息"的指令，不是真实消息内容：落库会污染会话历史、
+// 摘要与未读数（服务端配置 UnreadCount=false，本地未读却按消息条数推导），
+// 因此只通过 applyNotificationMsgs 应用 tips，不入消息缓存。
+func storableMsgs(msgs []*model.MsgData) []*model.MsgData {
+	out := make([]*model.MsgData, 0, len(msgs))
+	for _, m := range msgs {
+		if m == nil || model.IsStateChangeNotification(m.ContentType) {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// applyNotificationMsgs 把本次补拉到的消息里的撤回/删除 tips 应用到本地缓存。
+// 服务端已把 2101/2102 与普通消息一同落在聊天会话（占用其 seq），不再只针对 n_
+// 通知会话；tips 携带的原会话 ID 才是真正要改写/删除的目标会话。
 // affected 累积受影响的原会话，由调用方在该会话同步完成后再统一重算摘要。
 func (e *SeqSyncEngine) applyNotificationMsgs(convID string, msgs []*model.MsgData, affected map[string]struct{}) {
 	for _, m := range msgs {

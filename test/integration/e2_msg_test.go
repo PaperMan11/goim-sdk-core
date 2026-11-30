@@ -5,7 +5,7 @@ package integration
 // E2 消息链路（docs/INTEGRATION_TEST_PLAN.md §3 E2，核心）
 // 覆盖：E2.1 单聊收发 / E2.2 群聊收发 / E2.3 离线 SeqSync 补齐 / E2.4 NewestSeq /
 // E2.5 PullMsgBySeq / E2.6 历史消息落库 / E2.7 在线推送与离线 sync 双路径持久化 /
-// E2.8 推送消息实时落库且不推进游标
+// E2.8 推送消息实时落库且连续推进游标（缺口不推进）
 
 import (
 	"context"
@@ -477,10 +477,10 @@ func TestE2_PersistenceBothPaths(t *testing.T) {
 	}
 }
 
-// TestE2_PushPersistNoCursorAdvance E2.8 推送消息落库（2001 实时持久化）：
+// TestE2_PushPersistCursorAdvance E2.8 推送消息落库与游标推进（2001 实时持久化）：
 // B 在线收到 OnNewMessage 时消息已在 SQLite（clientMsgID/内容一致），
-// 且 maxSeqs 游标未被推送推进——游标仅由 gap 拉取推进，防推送丢失/乱序漏消息
-func TestE2_PushPersistNoCursorAdvance(t *testing.T) {
+// 且推送 seq 与本地游标连续（基线+1）时游标同步推进——下次登录不再重拉该条
+func TestE2_PushPersistCursorAdvance(t *testing.T) {
 	requireEnv(t)
 
 	u1, u2 := uniqueUser("a"), uniqueUser("b")
@@ -535,8 +535,10 @@ func TestE2_PushPersistNoCursorAdvance(t *testing.T) {
 	assert.Equal(t, content, found.Content)
 	assert.Positive(t, found.Seq)
 
-	// 游标未被推送推进（推送可能丢失/乱序，仅 gap 拉取推进）
+	// 连续推送推进游标（seq == 基线+1）：下次登录同步不再重拉这条消息；
+	// 若推送 seq 越过游标（缺口），游标必须停在原地交给补拉
 	afterSeqs, _, err := storB.GetMaxSeqs(u2)
 	require.NoError(t, err, "get maxSeqs after push")
-	assert.Equal(t, baseSeq, afterSeqs[convID], "cursor must not advance on push")
+	assert.Equal(t, found.Seq, afterSeqs[convID], "contiguous push should advance cursor to pushed seq")
+	assert.Equal(t, baseSeq+1, afterSeqs[convID], "cursor should advance by exactly one seq")
 }

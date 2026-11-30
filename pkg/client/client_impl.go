@@ -72,6 +72,13 @@ type DefaultClient struct {
 	entitySyncPending map[sdkSync.EntityKind]struct{} // 去抖窗口内累积的待同步实体类型
 	syncRunMu         sync.Mutex
 
+	// 推送缺口补拉：推送 seq 与本地游标不连续时触发一次轻量 seq 同步
+	// （seqGapPending 合并突发缺口，避免每条乱序消息起一个 goroutine；
+	//  seqGapCancel 由 mu 保护，Logout/Close 时取消）
+	seqGapMu      sync.Mutex
+	seqGapPending bool
+	seqGapCancel  context.CancelFunc
+
 	// 会话摘要写入串行化：推送、发送回调与后台 SeqSyncEngine 补拉通知可能并发，
 	// 避免读改写互相覆盖。同步引擎通过注入的 refreshSummary 共用这把锁。
 	convSummaryMu sync.Mutex
@@ -495,6 +502,10 @@ func (c *DefaultClient) stopBackgroundSync() {
 		c.syncCancel()
 		c.syncCancel = nil
 	}
+	if c.seqGapCancel != nil {
+		c.seqGapCancel()
+		c.seqGapCancel = nil
+	}
 	c.syncGen++ // 在途同步 goroutine 结束时视为过期，不覆盖状态/不发事件
 	c.syncState = SyncStateNone
 	c.mu.Unlock()
@@ -892,17 +903,35 @@ func (c *DefaultClient) handleMessagePush(resp *transport.Response) {
 		}
 		mm := manager.ConvProtoMsgData(msgData)
 		mm.ConversationID = convID
-		// 本地持久化：推送消息/通知实时写入消息缓存（与 SeqSyncEngine gap 拉取
-		// 入库同一路径，幂等；不推进 seq 游标——游标仍由同步引擎按缺口拉取推进，
-		// 避免推送丢失/乱序时跳号漏消息）
-		c.persistPushMsg(mm)
-		// 系统通知：NotificationElem 两段 JSON 解出 tips，按 ContentType 分流
-		if msgData.ContentType >= pbconstant.NotificationBegin {
-			c.dispatchNotification(msgData, mm, timestamp)
+		// 系统通知：NotificationElem 两段 JSON 解出 tips，按 ContentType 分流。
+		// 先应用 tips 再落库/推进游标：撤回/删除（2101/2102）游标越过该 seq 后
+		// 不会再从补拉出现，提前推进会丢掉未落地的状态变更。
+		if msgData.ContentType >= pbconstant.NotificationBegin && msgData.ContentType <= pbconstant.NotificationEnd {
+			mapped := c.dispatchNotification(msgData, mm, timestamp)
+			// 可展示 = 已识别的通知类型 + 服务端标记落库（Options["history"]=true，
+			// 如好友增删、群创建/成员进出）：落库进聊天历史、更新会话摘要，
+			// 并按普通消息派发 EventNewMsg，聊天框无需订阅各 tips 专属事件
+			storable := mapped && model.IsStorablePushMsg(mm)
+			if storable {
+				c.persistPushMsg(mm)
+				c.applyConversationSummary(mm, mm.ConversationID)
+			}
+			c.advancePushSeq(mm)
+			if storable {
+				c.bus.Publish(events.EventNewMsg, events.Event{
+					Type:       events.EventNewMsg,
+					Payload:    mm,
+					RawPayload: data,
+					Timestamp:  timestamp,
+				})
+			}
 			return
 		}
-		// 普通消息 → 更新会话摘要 + EventNewMsg
-		// （payload 为已转换的 model，携带推送 map key 得到的 ConversationID）
+		// 普通消息：落库 → 摘要 → 推进游标 → EventNewMsg
+		if model.IsStorablePushMsg(mm) {
+			c.persistPushMsg(mm)
+		}
+		c.advancePushSeq(mm)
 		c.applyConversationSummary(mm, convID)
 		c.bus.Publish(events.EventNewMsg, events.Event{
 			Type:       events.EventNewMsg,
@@ -923,9 +952,9 @@ func (c *DefaultClient) handleMessagePush(resp *transport.Response) {
 	}
 }
 
-// notificationConvID 消息类通知（2101/2102/2200）的会话 ID：服务端把通知消息
-// 归属到 n_ 前缀的通知会话（信封归属非原会话），tips 里携带的才是原会话 ID；
-// tips 缺失时回退信封归属（兼容旧服务端）
+// notificationConvID 消息类通知（2101/2102/2200）的会话 ID：服务端现在的推送信封
+// 与落库使用同一个聊天视角会话 ID，tips.ConversationID 与信封一致；
+// tips 缺失时回退信封归属（兼容旧服务端把通知落到 n_ 通知会话的情况）
 func notificationConvID(tipConvID, fallback string) string {
 	if tipConvID != "" {
 		return tipConvID
@@ -933,7 +962,9 @@ func notificationConvID(tipConvID, fallback string) string {
 	return fallback
 }
 
-// dispatchNotification 按 ContentType 分流系统通知
+// dispatchNotification 按 ContentType 分流系统通知，返回是否识别该类型；
+// 未识别（如信令类 1600+）只告警，调用方不得将其当作可展示消息落库或派发
+// EventNewMsg，避免聊天框出现无法渲染的未知消息。
 //
 // tips 解码策略：核心高频通知解码为具体 proto 类型；其余 payload 为 Detail JSON string，
 // RawPayload 始终保留 MsgData 原始 bytes，上层可自行解析。
@@ -942,7 +973,7 @@ func notificationConvID(tipConvID, fallback string) string {
 //   - 消息类通知（2101 撤回 / 2102 删除 / 2200 已读）实时应用到本地消息缓存
 //   - 实体类通知（好友/黑名单/群/会话）去抖触发实体增量同步（tips 不含完整实体数据，
 //     由同步引擎按游标从服务端拉取变更，如 1300 仅携带会话 ID 列表）
-func (c *DefaultClient) dispatchNotification(msgData *pbsdk.MsgData, mm *model.MsgData, timestamp int64) {
+func (c *DefaultClient) dispatchNotification(msgData *pbsdk.MsgData, mm *model.MsgData, timestamp int64) bool {
 	detail := extractNotificationDetail(msgData.Content)
 	data := convert.ToBytes(msgData.Content)
 
@@ -984,7 +1015,7 @@ func (c *DefaultClient) dispatchNotification(msgData *pbsdk.MsgData, mm *model.M
 			c.logger.Warnf("dispatchNotification: unmarshal delete tips failed, error=%v", err.Error())
 		}
 		convID := notificationConvID(tip.ConversationID, mm.ConversationID)
-		if len(tip.Seqs) > 0 {
+		if len(tip.Seqs) > 0 && tip.UserID == c.currentOwner() {
 			c.applyMsgCache("delete msgs", convID, func(owner string) error {
 				return c.storage.DeleteMsgs(owner, convID, tip.Seqs)
 			})
@@ -1107,7 +1138,9 @@ func (c *DefaultClient) dispatchNotification(msgData *pbsdk.MsgData, mm *model.M
 	default:
 		c.logger.Warnf("dispatchNotification: unmapped contentType=%d, clientMsgID=%s",
 			msgData.ContentType, msgData.ClientMsgID)
+		return false
 	}
+	return true
 }
 
 // persistPushMsg 服务端实时推送的消息/通知写入本地消息缓存（owner 未登录或 seq<=0 跳过，
@@ -1128,6 +1161,81 @@ func (c *DefaultClient) persistPushMsg(mm *model.MsgData) {
 			mm.ConversationID, mm.Seq, err.Error())
 	}
 	c.logger.Infof("client: persist pushed msg, conv=%s, msgID=%s, seq=%d", mm.ConversationID, mm.ClientMsgID, mm.Seq)
+}
+
+// seqGapSyncTimeout 推送缺口补拉的兜底超时（只补消息 gap，不含实体同步）
+const seqGapSyncTimeout = 30 * time.Second
+
+// advancePushSeq 推送消息落库后按「连续才推进」规则维护会话 seq 游标：
+//
+//	seq == 本地游标+1 → 推进并持久化，下次登录/重连同步不再重拉这一段；
+//	seq <= 本地游标  → 重复或乱序的旧消息，忽略；
+//	seq >  本地游标+1 → 中间有缺口（推送丢失/乱序），游标不前进，触发一次
+//	                    轻量 seq 补拉，把缺口补齐后再由同步推进。
+//
+// 调用前提：消息（或通知对应的状态变更）已写入本地存储——游标一旦越过某个 seq，
+// 该 seq 不会再从推送获得第二次，漏落库就是永久丢消息。
+func (c *DefaultClient) advancePushSeq(mm *model.MsgData) {
+	owner := c.currentOwner()
+	if owner == "" || mm == nil || mm.Seq <= 0 || mm.ConversationID == "" {
+		return
+	}
+	prev, advanced, err := c.storage.AdvanceMaxSeq(owner, mm.ConversationID, mm.Seq)
+	if err != nil {
+		c.logger.Warnf("client: advance push seq, conv=%s, seq=%d, error=%v",
+			mm.ConversationID, mm.Seq, err.Error())
+		return
+	}
+	if advanced || mm.Seq <= prev {
+		return
+	}
+	// 登录/重连同步在途：其 NewestSeq 缺口拉取本身就会覆盖这一段，无需另起补拉
+	if c.SyncState() == SyncStateSyncing {
+		return
+	}
+	c.triggerSeqGapSync(owner)
+}
+
+// triggerSeqGapSync 推送缺口触发的轻量补拉：只跑消息 seq 同步，不重复实体同步、
+// 不改动 SyncState（宿主界面不因单会话缺口闪「同步中」）。
+// 一轮补拉在途时合并后续缺口请求；与登录/重连同步共用 syncRunMu 串行游标读写。
+func (c *DefaultClient) triggerSeqGapSync(owner string) {
+	c.seqGapMu.Lock()
+	if c.seqGapPending {
+		c.seqGapMu.Unlock()
+		return
+	}
+	c.seqGapPending = true
+	c.seqGapMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), seqGapSyncTimeout)
+	c.mu.Lock()
+	if c.seqGapCancel != nil {
+		c.seqGapCancel() // 上一轮已结束或已被新缺口取代，取消无副作用
+	}
+	c.seqGapCancel = cancel
+	c.mu.Unlock()
+
+	safego.Go("client.seqGapSync", c.logger.Warnf, func() {
+		defer func() {
+			cancel()
+			c.seqGapMu.Lock()
+			c.seqGapPending = false
+			c.seqGapMu.Unlock()
+		}()
+
+		c.syncRunMu.Lock()
+		defer c.syncRunMu.Unlock()
+
+		// 补拉期间可能已 Logout / 切换账号：owner 不一致不得继续写
+		if cur, loggedIn := c.sessionOwner(); !loggedIn || cur != owner {
+			return
+		}
+		engine := sdkSync.NewSeqSyncEngine(c.msg, c.storage, owner, c.bus, c.logger, c.refreshSummary)
+		if err := engine.Sync(ctx); err != nil {
+			c.logger.Warnf("client: seq gap sync, owner=%s, error=%v", owner, err.Error())
+		}
+	})
 }
 
 // applySentConversationSummary 发送成功后更新会话摘要（会话 ID 由消息收发双方推导）
@@ -1160,7 +1268,7 @@ func (c *DefaultClient) applySentConversationSummary(msg *model.MsgData, resp *m
 //     撤回 → 摘要改写为 111 Revoke；被删除 → 回退到上一条（本地已无消息则清空）。
 func (c *DefaultClient) applyConversationSummary(msg *model.MsgData, conversationID string) {
 	owner := c.currentOwner()
-	if owner == "" || conversationID == "" || manager.IsNotificationConversation(conversationID) {
+	if owner == "" || conversationID == "" {
 		return
 	}
 

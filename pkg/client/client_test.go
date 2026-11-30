@@ -286,13 +286,54 @@ func TestPushMessagePersisted(t *testing.T) {
 	if len(msgs) != 1 || msgs[0].Seq != 5 || msgs[0].Content != "hello" {
 		t.Fatalf("pushed msg not persisted: %+v", msgs)
 	}
-	// seq 游标不得被推送推进（推送可能丢失，缺口由同步引擎拉取补齐）
+	// 首条推送 seq=5 与本地游标（无记录 = 0）不连续 → 游标不得跳跃推进，
+	// 否则 1..4 永远不会被补拉
 	maxSeqs, _, err := cli.storage.GetMaxSeqs("me")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := maxSeqs["si_c2c_test"]; ok {
-		t.Fatalf("push must not advance seq cursor, got maxSeq=%d", maxSeqs["si_c2c_test"])
+	if seq, ok := maxSeqs["si_c2c_test"]; ok && seq >= 5 {
+		t.Fatalf("push must not advance cursor across a hole, got maxSeq=%d", seq)
+	}
+}
+
+// TestPushContiguousAdvancesCursor 连续推送（seq == 本地游标+1）直接推进游标，
+// 下次登录/重连同步不再重拉已推送的消息
+func TestPushContiguousAdvancesCursor(t *testing.T) {
+	cli, m := newTestClient(t)
+	loginTestClient(cli, "me")
+	if err := cli.storage.SetMaxSeqs("me",
+		map[string]int64{"si_c2c_test": 4}, map[string]int64{"si_c2c_test": 1}); err != nil {
+		t.Fatal(err)
+	}
+
+	ch, unsub := cli.Subscribe(events.EventNewMsg)
+	defer unsub()
+
+	data, err := proto.Marshal(pushEnvelope(&pbsdk.MsgData{
+		RecvID: "me", SendID: "alice", Content: "hello", ContentType: 101, Seq: 5, ClientMsgID: "cm-5",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.router.Route(&transport.Response{ReqIdentifier: transport.WSPushMsg, Data: data})
+
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal("EventNewMsg not published within 2s")
+	}
+
+	// 事件在游标落盘之后才发布，因此此处读到的一定是推进后的值
+	maxSeqs, minSeqs, err := cli.storage.GetMaxSeqs("me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if maxSeqs["si_c2c_test"] != 5 {
+		t.Fatalf("contiguous push should advance cursor to 5, got %d", maxSeqs["si_c2c_test"])
+	}
+	if minSeqs["si_c2c_test"] != 1 {
+		t.Fatalf("minSeq must stay untouched, got %d", minSeqs["si_c2c_test"])
 	}
 }
 
@@ -331,6 +372,106 @@ func TestPushRevokeAppliesToCache(t *testing.T) {
 		if msg.Seq == 3 && msg.Status != model.MsgStatusRevoked {
 			t.Fatalf("seq=3 status=%d, want MsgStatusRevoked(%d)", msg.Status, model.MsgStatusRevoked)
 		}
+	}
+}
+
+// TestPushHistoryNotificationPersisted 可展示的系统通知（好友增删等，服务端
+// Options["history"]=true）要进聊天历史并推进该会话游标，聊天框与下次同步一致
+func TestPushHistoryNotificationPersisted(t *testing.T) {
+	cli, m := newTestClient(t)
+	loginTestClient(cli, "me")
+	// 会话已有前序 seq 6：通知 seq=7 连续，游标应推进到 7
+	if err := cli.storage.SetMaxSeqs("me",
+		map[string]int64{"si_c2c_test": 6}, map[string]int64{"si_c2c_test": 1}); err != nil {
+		t.Fatal(err)
+	}
+
+	// EventNewMsg 在「落库 → 应用 tips → 摘要 → 推进游标」之后发布，
+	// 等它即保证游标已落盘；它同时是宿主聊天框展示系统消息的入口
+	newMsg := make(chan *model.MsgData, 1)
+	ch, unsub := cli.Subscribe(events.EventNewMsg)
+	defer unsub()
+	go func() {
+		for ev := range ch {
+			if msg, ok := ev.Payload.(*model.MsgData); ok {
+				newMsg <- msg
+				return
+			}
+		}
+	}()
+
+	msg := notificationMsg(t, pbconstant.FriendAddedNotification,
+		&pbsdk.FromToUserID{FromUserID: "alice", ToUserID: "me"}, 7)
+	msg.SendID = "alice"
+	msg.RecvID = "me"
+	msg.SessionType = pbconstant.SingleChatType
+	msg.Options = map[string]bool{pbconstant.IsHistory: true}
+	data, err := proto.Marshal(pushEnvelope(msg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.router.Route(&transport.Response{ReqIdentifier: transport.WSPushMsg, Data: data})
+
+	select {
+	case got := <-newMsg:
+		if got.ContentType != pbconstant.FriendAddedNotification || got.Seq != 7 || got.ConversationID != "si_c2c_test" {
+			t.Fatalf("EventNewMsg payload = %+v, want friend-added in si_c2c_test seq 7", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("EventNewMsg not published for history notification")
+	}
+
+	msgs, err := cli.storage.ListMsgsByConversation("me", "si_c2c_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 1 || msgs[0].Seq != 7 || msgs[0].ContentType != pbconstant.FriendAddedNotification {
+		t.Fatalf("history notification not persisted: %+v", msgs)
+	}
+	maxSeqs, _, err := cli.storage.GetMaxSeqs("me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if maxSeqs["si_c2c_test"] != 7 {
+		t.Fatalf("cursor = %d, want 7", maxSeqs["si_c2c_test"])
+	}
+}
+
+// TestPushSignalNotificationNotPersisted 实时信号类通知（好友申请/审批、资料更新、
+// 已读回执等，服务端 Options["history"]=false）只发事件，不进入聊天历史
+func TestPushSignalNotificationNotPersisted(t *testing.T) {
+	cli, m := newTestClient(t)
+	loginTestClient(cli, "me")
+
+	applied := make(chan struct{}, 1)
+	ch, unsub := cli.Subscribe(events.EventFriendApplication)
+	defer unsub()
+	go func() {
+		for range ch {
+			applied <- struct{}{}
+		}
+	}()
+
+	// 不可靠通知不落库、不分配 seq（Seq=0）
+	msg := notificationMsg(t, pbconstant.FriendApplicationNotification,
+		&pbsdk.FriendApplicationTips{}, 0)
+	msg.SendID = "alice"
+	msg.RecvID = "me"
+	msg.SessionType = pbconstant.SingleChatType
+	msg.Options = map[string]bool{pbconstant.IsHistory: false}
+	data, err := proto.Marshal(pushEnvelope(msg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.router.Route(&transport.Response{ReqIdentifier: transport.WSPushMsg, Data: data})
+	waitForSubscribe(t, applied)
+
+	msgs, err := cli.storage.ListMsgsByConversation("me", "si_c2c_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 0 {
+		t.Fatalf("signal notification must not be persisted: %+v", msgs)
 	}
 }
 

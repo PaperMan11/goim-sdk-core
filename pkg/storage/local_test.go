@@ -28,6 +28,44 @@ func convIDs(items []*model.Conversation) []string {
 	return out
 }
 
+func TestStorageAdvanceMaxSeq(t *testing.T) {
+	for name, stor := range newLocalStorages(t) {
+		t.Run(name, func(t *testing.T) {
+			const owner = "u1"
+			require.NoError(t, stor.SetMaxSeqs(owner, map[string]int64{"c1": 4}, map[string]int64{"c1": 1}))
+
+			// 连续（cur+1）：推进
+			prev, advanced, err := stor.AdvanceMaxSeq(owner, "c1", 5)
+			require.NoError(t, err)
+			require.True(t, advanced)
+			require.Equal(t, int64(4), prev)
+
+			// 重复投递（seq <= cur）：不推进
+			prev, advanced, err = stor.AdvanceMaxSeq(owner, "c1", 5)
+			require.NoError(t, err)
+			require.False(t, advanced)
+			require.Equal(t, int64(5), prev)
+
+			// 缺口（seq > cur+1）：不推进，留给补拉
+			prev, advanced, err = stor.AdvanceMaxSeq(owner, "c1", 8)
+			require.NoError(t, err)
+			require.False(t, advanced)
+			require.Equal(t, int64(5), prev)
+
+			// 无游标的新会话：0 → 1 连续，推进
+			_, advanced, err = stor.AdvanceMaxSeq(owner, "c2", 1)
+			require.NoError(t, err)
+			require.True(t, advanced)
+
+			maxSeqs, minSeqs, err := stor.GetMaxSeqs(owner)
+			require.NoError(t, err)
+			require.Equal(t, int64(5), maxSeqs["c1"])
+			require.Equal(t, int64(1), maxSeqs["c2"])
+			require.Equal(t, int64(1), minSeqs["c1"]) // min 不被推进覆盖
+		})
+	}
+}
+
 func TestStorageLocalConversations(t *testing.T) {
 	for name, stor := range newLocalStorages(t) {
 		t.Run(name, func(t *testing.T) {

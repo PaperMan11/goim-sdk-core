@@ -126,7 +126,7 @@ go test ./test/integration/... -v -count=1
 > 4. 同步失败**不影响登录成功**——不再伪装成 `EventLoginFailed`；由下轮重连或通知触发的同步自动重试（游标幂等，只补未完成部分）。
 > 5. 断言「本地数据已就绪」的用例（E4.x 首拉、E4.6 全量回退、E5.2 补齐、E6.1/E6.3）须等 `EventSyncFinish`（或轮询 `SyncState()==Synced`），**不得**只等 `EventLoginSuccess`。
 > 6. 重连后的 resync 走同一后台同步：新一轮启动会取消上一轮在途同步（旧轮结束不发事件）；重复 Login 同理。
-> 7. 同步期间 `EventNewMsg` 等实时事件照常到达（推送入库与 gap 拉取同路径幂等，不推进游标）；UI 全量刷新以 `EventSyncFinish` 为信号。
+> 7. 同步期间 `EventNewMsg` 等实时事件照常到达（推送入库与 gap 拉取同路径幂等；连续推送会推进游标，缺口留给补拉）；UI 全量刷新以 `EventSyncFinish` 为信号。
 
 ### E2 消息链路（核心）
 
@@ -139,9 +139,9 @@ go test ./test/integration/... -v -count=1
 | E2.5 | PullMsgBySeq（1002） | 指定 seq 范围/分页/order 拉取 | 返回条数与范围一致，`IsEnd`/`EndSeq` 正确 |
 | E2.6 | 历史消息落库 | 收发 N 条后查 SQLite | 消息与 seq 完整、可按会话查询 |
 | E2.7 | 消息持久化参数 | 验证服务端在线/离线推送均可达 | 在线走 gateway 推送，离线登录后走 sync，两条路径都拿到同一 clientMsgID |
-| E2.8 | 推送消息落库（2001 实时持久化） | B 在线，A 发 1 条消息 | B 收到 `OnNewMessage` 后直接查 B 的 SQLite：该消息已存在（clientMsgID 匹配、内容一致）；且 maxSeqs 游标**未**被推送推进（推送可能丢失/乱序，游标仅由 gap 拉取推进） |
+| E2.8 | 推送消息落库与游标推进（2001 实时持久化） | B 在线且 `maxSeqs[bConv]` 已由 gap 拉取建立为 N，A 发 1 条消息（seq=N+1） | B 收到 `OnNewMessage` 后查 B 的 SQLite：消息已存在（clientMsgID 匹配、内容一致）；且 `maxSeqs` 推进到 N+1。若推送 seq 越过本地游标（缺口），游标必须**不**前进，由补拉补齐 |
 
-> 📝 **E2 执行状态（2026-11-02 编写，✅ 2026-11-03 全部通过）**：6 个测试函数覆盖 E2.1-E2.8 —— `TestE2_SingleChatSend`（E2.1 ✅）、`TestE2_GroupChatSend`（E2.2 ✅）、`TestE2_OfflineSeqSync`（E2.3/E2.4/E2.5 ✅）、`TestE2_HistoryLocalStorage`（E2.6 ✅）、`TestE2_PersistenceBothPaths`（E2.7 ✅ 严格版，write-through 回归哨兵）、`TestE2_PushPersistNoCursorAdvance`（E2.8 ✅）。
+> 📝 **E2 执行状态（2026-11-02 编写，✅ 2026-11-03 全部通过）**：6 个测试函数覆盖 E2.1-E2.8 —— `TestE2_SingleChatSend`（E2.1 ✅）、`TestE2_GroupChatSend`（E2.2 ✅）、`TestE2_OfflineSeqSync`（E2.3/E2.4/E2.5 ✅）、`TestE2_HistoryLocalStorage`（E2.6 ✅）、`TestE2_PersistenceBothPaths`（E2.7 ✅ 严格版，write-through 回归哨兵）、`TestE2_PushPersistCursorAdvance`（E2.8 ✅，2026-11-30 起断言改为「连续推进、缺口不推进」）。
 > 实现说明：① E2.6-E2.8 经 `newTestClientWithStorage` 以 `ClientConfig.Storage` 注入 SQLite（SDK 与断言共用同一连接，避免双连接文件锁），直接断言本地落库；② E2.6/E2.8 依赖 `handleMessagePush` 先 `persistPushMsg` 再发布 `EventNewMsg` 的时序——收到事件即落库完成；③ E2.8 游标基线由「预热消息发给未登录的 B → B 首登 gap 拉取」建立，保证基线来自同步引擎而非推送。
 > 对接结论：④ 服务端 C2C 会话 ID 命名规则为 `si_<userA>_<userB>`；⑤ sender 也会收到 2001 推送回显（发送端同样走 persistPushMsg 落库）；服务端方案 A（write-through）上线后 **1003 ack 即提交信号**，回显信号退役——E2.7 已改为 ack 后首轮严格断言；⑥ 推送到达顺序不保证（实测 seq6 先于 seq5 到达）——测试基建 `msgBox.recv` 已改为非目标消息暂存复用，不得丢弃；⑦ 多客户端联调时用 `newTestClient(t, "A"/"B")` 标签日志区分归属。
 

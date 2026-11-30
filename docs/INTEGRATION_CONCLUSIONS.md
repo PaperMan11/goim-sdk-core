@@ -130,7 +130,7 @@
 |---|---|
 | 登录 | `Login` 返回时仅 Token + WS 就绪；同步在后台，`SyncState: None→Syncing→Synced` |
 | 事件序列 | `EventLoginSuccess` → `EventSyncStart` → `EventSyncFinish`（失败为 `EventSyncFailed`） |
-| 游标推进 | 仅 gap 拉取推进；实时推送可能丢失/乱序，**不推进游标** |
+| 游标推进 | gap 拉取推进；实时推送在 seq 连续时也推进（缺口不推进并触发轻量补拉），消灭重登后重拉已推送消息 |
 | 缺口补拉 | 批内 seq 不连续时有界重试 3×200ms；耗尽视为永久缺失并 Warn；补拉失败游标停在缺口前 |
 | 实体增量 | 收到 1201-1210/1501-1515 通知后约 500ms 去抖，自动拉取增量补全实体 |
 | 重连 | 自动重连 → `EventReconnect` → 后台 resync（gap + 五类增量） |
@@ -161,4 +161,4 @@
 5. 请求字段名按接口区分 `fromUserID`/`ownerUserID`/`userID`；列表取包装对象内的数组。
 6. 会话单项设置先 `get_conversations` 取回，再改字段提交（完整 upsert）。
 7. 上传：FormData 文件字段名固定 `file` 且最后；下载只走 `access_url` 预签名，并处理过期重签。
-8. 本地只持久化对象 key 与同步游标；游标仅由 gap 拉取推进，实时推送不推进。
+8. 本地只持久化对象 key 与同步游标；游标由 gap 拉取驱动，实时推送仅在 seq 连续时推进（缺口留给补拉）。

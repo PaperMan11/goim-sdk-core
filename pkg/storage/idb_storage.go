@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"syscall/js"
 
 	"github.com/PaperMan11/goim-sdk-core/pkg/model"
@@ -31,6 +32,9 @@ import (
 
 type IdbStorage struct {
 	goimIdb js.Value // JS 侧 goimIdb 全局对象
+	// seqMu 串行化 seq 游标的读改写（推送连续推进与同步引擎整表写入并发）。
+	// JS 侧单事务只保证单次操作原子，跨 get+set 的读改写仍需进程内互斥。
+	seqMu sync.Mutex
 }
 
 // awaitPromise 阻塞等待 JS Promise 解析
@@ -200,6 +204,12 @@ func (s *IdbStorage) GetMaxSeqs(owner string) (map[string]int64, map[string]int6
 }
 
 func (s *IdbStorage) SetMaxSeqs(owner string, maxSeqs, minSeqs map[string]int64) error {
+	s.seqMu.Lock()
+	defer s.seqMu.Unlock()
+	return s.setMaxSeqs(owner, maxSeqs, minSeqs)
+}
+
+func (s *IdbStorage) setMaxSeqs(owner string, maxSeqs, minSeqs map[string]int64) error {
 	maxJSON := ""
 	if len(maxSeqs) > 0 {
 		bs, _ := json.Marshal(maxSeqs)
@@ -216,6 +226,30 @@ func (s *IdbStorage) SetMaxSeqs(owner string, maxSeqs, minSeqs map[string]int64)
 		"minSeqsJSON": minJSON,
 	})
 	return err
+}
+
+func (s *IdbStorage) AdvanceMaxSeq(owner, conversationID string, seq int64) (int64, bool, error) {
+	if conversationID == "" || seq <= 0 {
+		return 0, false, nil
+	}
+	s.seqMu.Lock()
+	defer s.seqMu.Unlock()
+	maxSeqs, minSeqs, err := s.GetMaxSeqs(owner)
+	if err != nil {
+		return 0, false, err
+	}
+	if maxSeqs == nil {
+		maxSeqs = map[string]int64{}
+	}
+	prev := maxSeqs[conversationID]
+	if seq != prev+1 {
+		return prev, false, nil
+	}
+	maxSeqs[conversationID] = seq
+	if err := s.setMaxSeqs(owner, maxSeqs, minSeqs); err != nil {
+		return 0, false, err
+	}
+	return prev, true, nil
 }
 
 func (s *IdbStorage) GetVersion(owner, entity string) (string, uint64, error) {

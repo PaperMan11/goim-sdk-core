@@ -45,6 +45,11 @@ type Storage interface {
 	GetMaxSeqs(ownerUserID string) (maxSeqs map[string]int64, minSeqs map[string]int64, err error)
 	// SetMaxSeqs 写入最大/最小 seq
 	SetMaxSeqs(ownerUserID string, maxSeqs, minSeqs map[string]int64) error
+	// AdvanceMaxSeq 单会话游标的连续推进（WS 推送路径用）：仅当 seq 与当前游标
+	// 连续（seq == cur+1）时写入并返回 advanced=true。返回推进前游标 prev：
+	// seq <= prev 为重复/乱序旧消息，seq > prev+1 为缺口（调用方触发补拉）。
+	// 读改写在存储内原子完成，不与 SetMaxSeqs 的并发写入互相覆盖。
+	AdvanceMaxSeq(ownerUserID, conversationID string, seq int64) (prev int64, advanced bool, err error)
 
 	// GetVersion 获取增量同步游标（entity 见 Entity* 常量；不存在时返回 ("", 0, nil)）
 	GetVersion(ownerUserID, entity string) (versionID string, version uint64, err error)
@@ -257,6 +262,25 @@ func (s *MemoryStorage) SetMaxSeqs(owner string, maxSeqs, minSeqs map[string]int
 		min map[string]int64
 	}{max: maxSeqs, min: minSeqs}
 	return nil
+}
+
+func (s *MemoryStorage) AdvanceMaxSeq(owner, conversationID string, seq int64) (int64, bool, error) {
+	if conversationID == "" || seq <= 0 {
+		return 0, false, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := s.seqs[owner]
+	if entry.max == nil {
+		entry.max = map[string]int64{}
+	}
+	prev := entry.max[conversationID]
+	if seq != prev+1 {
+		return prev, false, nil
+	}
+	entry.max[conversationID] = seq
+	s.seqs[owner] = entry
+	return prev, true, nil
 }
 
 func (s *MemoryStorage) GetVersion(owner, entity string) (string, uint64, error) {
