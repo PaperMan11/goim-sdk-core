@@ -202,4 +202,9 @@ var eventTypeNames = []string{
 	"EventGroupMemberInvited",        // 52
 	"EventConversationCreated",       // 53
 	"EventTokenRefreshFailed",        // 54
+	"EventGroupMemberInfoSet",        // 55
+	"EventGroupMemberSetToAdmin",     // 56
+	"EventGroupMemberSetToOrdinary",  // 57
+	"EventGroupInfoSetAnnouncement",  // 58
+	"EventGroupInfoSetName",          // 59
 }

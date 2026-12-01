@@ -76,6 +76,14 @@ const (
 	// Token 自动刷新失败（Payload: *model.TokenRefreshFailedData）。
 	// 追加在末尾：保持已有事件数值不变（跨语言按数值透传）。
 	EventTokenRefreshFailed
+
+	// —— 群成员资料 / 管理员 / 群公告 / 群名称变更（1516~1520）——
+	// 追加在末尾：保持已有事件数值不变（跨语言按数值透传）。
+	EventGroupMemberInfoSet       // 群成员信息变更（1516）
+	EventGroupMemberSetToAdmin    // 群成员设为管理员（1517）
+	EventGroupMemberSetToOrdinary // 群成员设为普通成员（1518）
+	EventGroupInfoSetAnnouncement // 群公告变更（1519）
+	EventGroupInfoSetName         // 群名称变更（1520）
 )
 
 // Event WS 事件通用封装

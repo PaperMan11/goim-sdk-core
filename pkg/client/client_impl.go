@@ -1134,6 +1134,21 @@ func (c *DefaultClient) dispatchNotification(msgData *pbsdk.MsgData, mm *model.M
 	case pbconstant.GroupCancelMutedNotification: // 1515
 		decodeTip(events.EventGroupCancelMuted, &pbsdk.GroupCancelMutedTips{})
 		c.triggerEntitySync(sdkSync.KindGroup)
+	case pbconstant.GroupMemberInfoSetNotification: // 1516
+		decodeTip(events.EventGroupMemberInfoSet, &pbsdk.GroupMemberInfoSetTips{})
+		c.triggerEntitySync(sdkSync.KindGroup)
+	case pbconstant.GroupMemberSetToAdminNotification: // 1517
+		decodeTip(events.EventGroupMemberSetToAdmin, &pbsdk.GroupMemberInfoSetTips{})
+		c.triggerEntitySync(sdkSync.KindGroup)
+	case pbconstant.GroupMemberSetToOrdinaryUserNotification: // 1518
+		decodeTip(events.EventGroupMemberSetToOrdinary, &pbsdk.GroupMemberInfoSetTips{})
+		c.triggerEntitySync(sdkSync.KindGroup)
+	case pbconstant.GroupInfoSetAnnouncementNotification: // 1519
+		decodeTip(events.EventGroupInfoSetAnnouncement, &pbsdk.GroupInfoSetAnnouncementTips{})
+		c.triggerEntitySync(sdkSync.KindGroup)
+	case pbconstant.GroupInfoSetNameNotification: // 1520
+		decodeTip(events.EventGroupInfoSetName, &pbsdk.GroupInfoSetNameTips{})
+		c.triggerEntitySync(sdkSync.KindGroup)
 
 	default:
 		c.logger.Warnf("dispatchNotification: unmapped contentType=%d, clientMsgID=%s",
