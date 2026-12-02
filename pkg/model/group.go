@@ -110,15 +110,24 @@ type IncrementalGroups struct {
 	Full      bool        `json:"full"`
 }
 
-// IncrementalMembers 增量群成员列表（群维度游标）
+// IncrementalMembers 增量群成员列表（群维度游标）—— 对齐服务端 group.GetIncrementalGroupMemberResp
+//
+// 服务端除成员 insert/delete/update 外，还会在相关变更发生时附带：
+//   - Group：群信息变更（如成员数变化）时下发的最新群信息，客户端需本地 upsert 刷新
+//   - SortVersion：排序键变更时下发，客户端据此判断是否需要重排群列表
+//
+// GroupID 为 SDK 本地回填（服务端响应不含该字段，由 manager 用入参 groupID 填充），
+// 供 EventGroupMemberSynced 事件载荷标识归属群。
 type IncrementalMembers struct {
-	VersionID string                `json:"versionID"`
-	Version   uint64                `json:"version"`
-	GroupID   string                `json:"groupID"`
-	Delete    []string              `json:"delete"`
-	Insert    []GroupMemberFullInfo `json:"insert"`
-	Update    []GroupMemberFullInfo `json:"update"`
-	Full      bool                  `json:"full"`
+	VersionID   string                `json:"versionID"`
+	Version     uint64                `json:"version"`
+	GroupID     string                `json:"groupID"`
+	Delete      []string              `json:"delete"`
+	Insert      []GroupMemberFullInfo `json:"insert"`
+	Update      []GroupMemberFullInfo `json:"update"`
+	Full        bool                  `json:"full"`
+	Group       *GroupInfo            `json:"group,omitempty"`       // 群信息变更时附带的最新群信息
+	SortVersion uint64                `json:"sortVersion,omitempty"` // 排序版本：变化时客户端需重排群列表
 }
 
 // FullMemberIDs 群成员 ID 全量

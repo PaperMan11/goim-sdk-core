@@ -1113,6 +1113,77 @@ func TestEntitySync_GroupsIncrementalWithMembers(t *testing.T) {
 	}
 }
 
+// TestEntitySync_GroupMemberPiggybackGroup 成员增量响应附带 Group / SortVersion 时：
+//   - Group 落库刷新本地群信息（成员数等字段不陈旧）
+//   - 事件载荷携带 GroupID（manager 回填）与 SortVersion，供上层判断重排
+func TestEntitySync_GroupMemberPiggybackGroup(t *testing.T) {
+	stor := storage.NewMemoryStorage()
+	// 预置本地群 g1：成员数为旧值，验证 piggyback 会刷新
+	if err := stor.UpsertGroups(testOwner, []*model.GroupInfo{{GroupID: "g1", GroupName: "old", MemberCount: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	group := &mockGroupSource{
+		incMembers: map[string]*model.IncrementalMembers{
+			"g1": {
+				VersionID: "mv1", Version: 3, GroupID: "g1",
+				Insert:      []model.GroupMemberFullInfo{{GroupID: "g1", UserID: "m_new"}},
+				Group:       &model.GroupInfo{GroupID: "g1", GroupName: "g1", MemberCount: 5},
+				SortVersion: 7,
+			},
+		},
+	}
+	bus, chans := newTestBus(t, events.EventGroupMemberSynced)
+	engine := NewEntitySyncEngine(&mockRelSource{}, group, &mockConvSource{}, stor, testOwner, bus, &logger.NopLogger{})
+
+	if err := engine.SyncGroupMembers(context.Background(), "g1"); err != nil {
+		t.Fatalf("SyncGroupMembers: %v", err)
+	}
+
+	// 附带群信息已刷新本地缓存（成员数 2 → 5，群名同步更新）
+	gs, _ := stor.ListGroups(testOwner)
+	if len(gs) != 1 {
+		t.Fatalf("groups = %d, want 1", len(gs))
+	}
+	if gs[0].MemberCount != 5 {
+		t.Errorf("g1 MemberCount = %d, want 5 (piggyback group not applied)", gs[0].MemberCount)
+	}
+	if gs[0].GroupName != "g1" {
+		t.Errorf("g1 GroupName = %q, want g1", gs[0].GroupName)
+	}
+	// 成员增量照常落库
+	ms, _ := stor.ListGroupMembers(testOwner, "g1")
+	if len(ms) != 1 || ms[0].UserID != "m_new" {
+		t.Fatalf("members = %+v, want [m_new]", ms)
+	}
+	// 游标推进
+	if vID, ver, _ := stor.GetVersion(testOwner, "groupMembers:g1"); vID != "mv1" || ver != 3 {
+		t.Errorf("groupMembers:g1 version = %s/%d, want mv1/3", vID, ver)
+	}
+	// 事件载荷：GroupID 回填 + SortVersion + Group 透出
+	select {
+	case raw := <-chans[0]:
+		ev, ok := raw.(events.Event)
+		if !ok {
+			t.Fatalf("event type = %T, want events.Event", raw)
+		}
+		inc, ok := ev.Payload.(*model.IncrementalMembers)
+		if !ok {
+			t.Fatalf("payload type = %T, want *model.IncrementalMembers", ev.Payload)
+		}
+		if inc.GroupID != "g1" {
+			t.Errorf("payload GroupID = %q, want g1", inc.GroupID)
+		}
+		if inc.SortVersion != 7 {
+			t.Errorf("payload SortVersion = %d, want 7", inc.SortVersion)
+		}
+		if inc.Group == nil || inc.Group.MemberCount != 5 {
+			t.Errorf("payload Group = %+v, want MemberCount 5", inc.Group)
+		}
+	default:
+		t.Fatal("EventGroupMemberSynced not published")
+	}
+}
+
 // TestEntitySync_GroupMembersGapHeal 成员同步失败后，下次同步经游标补偿恢复
 //
 // 场景：群信息入库成功、群游标已推进，但 g2 成员同步失败 —— 该群不会再出现在
@@ -1224,6 +1295,118 @@ func TestEntitySync_GroupMemberUpdateRetry(t *testing.T) {
 	}
 	if len(group.memberIncArg) != 2 {
 		t.Errorf("g1 member sync calls = %d, want 2（首败 + 重试）", len(group.memberIncArg))
+	}
+}
+
+// TestEntitySync_GroupsSteadyStateMemberReconcile 稳态空增量：join-group 返回无变更，
+// afterSync 不触发成员同步 → reconcileGroupMembers 必须兜住对所有本地群跑一次成员增量。
+//
+// 直接复现用户线上场景：服务端 get_incremental_join_groups 返回
+// {"version":2,"versionID":"6affe..."}（无 full、无 insert/update/delete），
+// 本地已有群 g1（游标也已存在）——旧逻辑下成员永远不被同步。
+func TestEntitySync_GroupsSteadyStateMemberReconcile(t *testing.T) {
+	stor := storage.NewMemoryStorage()
+	// 预置本地群 + 成员游标（模拟之前已经跑过一次成员同步）
+	if err := stor.UpsertGroups(testOwner, []*model.GroupInfo{{GroupID: "g1", GroupName: "steady"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stor.UpsertGroupMembers(testOwner, "g1", []*model.GroupMemberFullInfo{{GroupID: "g1", UserID: "m_old"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stor.SetVersion(testOwner, storage.EntityJoinGroups, "gv0", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := stor.SetVersion(testOwner, fmt.Sprintf(storage.EntityGroupMembersFmt, "g1"), "mv0", 1); err != nil {
+		t.Fatal(err)
+	}
+
+	// 稳态空增量：只有 version/versionID，full=false（零值），insert/update/delete 全空
+	group := &mockGroupSource{
+		incGroups: &model.IncrementalGroups{VersionID: "gv0", Version: 2},
+		incMembers: map[string]*model.IncrementalMembers{
+			"g1": {
+				VersionID: "mv1", Version: 2, GroupID: "g1",
+				Insert: []model.GroupMemberFullInfo{{GroupID: "g1", UserID: "m_new"}},
+			},
+		},
+	}
+	bus, chans := newTestBus(t, events.EventGroupMemberSynced, events.EventGroupListSynced)
+
+	engine := NewEntitySyncEngine(&mockRelSource{}, group, &mockConvSource{}, stor, testOwner, bus, &logger.NopLogger{})
+	if err := engine.SyncGroups(context.Background()); err != nil {
+		t.Fatalf("SyncGroups: %v", err)
+	}
+
+	// afterSync 空转（稳态无变更）→ reconcile 兜住 g1 → 成员增量被调用
+	if len(group.memberIncArg) != 1 || group.memberIncArg[0] != "g1" {
+		t.Errorf("member sync calls = %v, want [g1]", group.memberIncArg)
+	}
+	// 新成员落库
+	ms, _ := stor.ListGroupMembers(testOwner, "g1")
+	if len(ms) != 2 {
+		t.Fatalf("g1 members = %d, want 2 (m_old + m_new)", len(ms))
+	}
+	// 成员游标推进
+	if mvID, mv, _ := stor.GetVersion(testOwner, fmt.Sprintf(storage.EntityGroupMembersFmt, "g1")); mvID != "mv1" || mv != 2 {
+		t.Errorf("groupMembers:g1 = %s/%d, want mv1/2", mvID, mv)
+	}
+	// join-group 游标推进
+	if vID, ver, _ := stor.GetVersion(testOwner, storage.EntityJoinGroups); vID != "gv0" || ver != 2 {
+		t.Errorf("joinGroups = %s/%d, want gv0/2", vID, ver)
+	}
+	// 事件：群列表 + 成员各发一次
+	if got := drainEvents(chans[0], 5); got != 1 {
+		t.Errorf("EventGroupListSynced count = %d, want 1", got)
+	}
+	if got := drainEvents(chans[1], 5); got != 1 {
+		t.Errorf("EventGroupMemberSynced count = %d, want 1", got)
+	}
+}
+
+// TestEntitySync_GroupsFullEqualReconcile 全量回退 + IDHash 相等：
+// runFullSync 的 equal 分支跳过 afterFull → reconcileGroupMembers 兜住所有本地群的成员同步
+func TestEntitySync_GroupsFullEqualReconcile(t *testing.T) {
+	stor := storage.NewMemoryStorage()
+	if err := stor.UpsertGroups(testOwner, []*model.GroupInfo{{GroupID: "g1", GroupName: "steady"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stor.SetVersion(testOwner, storage.EntityJoinGroups, "gv0", 1); err != nil {
+		t.Fatal(err)
+	}
+	// 成员游标存在（之前跑过一次）
+	if err := stor.SetVersion(testOwner, fmt.Sprintf(storage.EntityGroupMembersFmt, "g1"), "mv0", 1); err != nil {
+		t.Fatal(err)
+	}
+
+	group := &mockGroupSource{
+		// join-group 版本日志重建 → full=true
+		incGroups: &model.IncrementalGroups{VersionID: "gv1", Version: 5, Full: true},
+		fullJoin:  &model.FullGroupIDs{VersionID: "gv1", Version: 5, Equal: true}, // IDHash 相等 → equal 短路
+		// reconcile 兜住 g1 → 成员增量有新成员
+		incMembers: map[string]*model.IncrementalMembers{
+			"g1": {
+				VersionID: "mv1", Version: 3, GroupID: "g1",
+				Insert: []model.GroupMemberFullInfo{{GroupID: "g1", UserID: "m_fresh"}},
+			},
+		},
+	}
+	bus, _ := newTestBus(t)
+	engine := NewEntitySyncEngine(&mockRelSource{}, group, &mockConvSource{}, stor, testOwner, bus, &logger.NopLogger{})
+
+	if err := engine.SyncGroups(context.Background()); err != nil {
+		t.Fatalf("SyncGroups: %v", err)
+	}
+
+	// runFullSync 的 equal 短路了 afterFull，但 reconcile 应该兜住
+	if len(group.memberIncArg) != 1 || group.memberIncArg[0] != "g1" {
+		t.Errorf("member sync calls = %v, want [g1] (reconcile 兜住)", group.memberIncArg)
+	}
+	ms, _ := stor.ListGroupMembers(testOwner, "g1")
+	if len(ms) != 1 || ms[0].UserID != "m_fresh" {
+		t.Fatalf("g1 members = %+v, want [m_fresh]", ms)
+	}
+	if mvID, mv, _ := stor.GetVersion(testOwner, fmt.Sprintf(storage.EntityGroupMembersFmt, "g1")); mvID != "mv1" || mv != 3 {
+		t.Errorf("groupMembers:g1 = %s/%d, want mv1/3", mvID, mv)
 	}
 }
 

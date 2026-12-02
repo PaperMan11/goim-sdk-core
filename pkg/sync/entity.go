@@ -420,6 +420,8 @@ func (e *EntitySyncEngine) SyncBlacks(ctx context.Context) error {
 func (e *EntitySyncEngine) SyncGroups(ctx context.Context) error {
 	// 全量回退：先收集所有群再一次性入库，随后逐群拉成员
 	var allGroups []*model.GroupInfo
+	// afterSync / afterFull 处理过的群 ID 集合 —— reconcile 跳过，避免重复 HTTP 请求
+	handled := make(map[string]struct{})
 	if err := runIncSync(e, ctx,
 		incSyncSpec[model.GroupInfo]{
 			key:   storage.EntityJoinGroups,
@@ -444,11 +446,13 @@ func (e *EntitySyncEngine) SyncGroups(ctx context.Context) error {
 					if err := e.SyncGroupMembers(ctx, g.GroupID); err != nil {
 						return fmt.Errorf("group %s members: %w", g.GroupID, err)
 					}
+					handled[g.GroupID] = struct{}{}
 				}
 				for _, g := range ch.update {
 					if err := e.SyncGroupMembers(ctx, g.GroupID); err != nil {
 						return fmt.Errorf("group %s members: %w", g.GroupID, err)
 					}
+					handled[g.GroupID] = struct{}{}
 				}
 				return nil
 			},
@@ -487,32 +491,36 @@ func (e *EntitySyncEngine) SyncGroups(ctx context.Context) error {
 					if err := e.SyncGroupMembers(ctx, g.GroupID); err != nil {
 						return fmt.Errorf("group %s members: %w", g.GroupID, err)
 					}
+					handled[g.GroupID] = struct{}{}
 				}
 				return nil
 			},
 		}); err != nil {
 		return err
 	}
-	return e.reconcileGroupMembers(ctx)
+	return e.reconcileGroupMembers(ctx, handled)
 }
 
-// reconcileGroupMembers 成员游标补偿
+// reconcileGroupMembers 群成员稳态校验 + 漏同步补偿
 //
-// 不变量：本地群已入库 ⟹ 必有 groupMembers:<gid> 游标（SyncGroupMembers 内部游标落盘是最后一步）。
-// 若上次同步"群信息已落库、成员同步失败"，群游标已推进，该群不会再次出现在增量响应中，
-// 全量回退 equal 分支也会跳过成员循环 —— 这里按游标缺失 diff 出漏同步的群补一次同步。
-// 健康状态下本地 diff 为空，零额外网络请求。
-func (e *EntitySyncEngine) reconcileGroupMembers(ctx context.Context) error {
-	versions, err := e.stor.ListVersions(e.owner)
-	if err != nil {
-		return err
-	}
+// 每次 SyncGroups 结束后调用，覆盖**所有本地群**（不管游标是否已存在）。
+//
+// 两类场景都能命中：
+//  1. 稳态空增量（join-group update/insert 为空 → afterSync 无群可遍历）：
+//     对每个本地群发一次成员增量，若版本追平则返回空、游标不动（幂等）。
+//     解决推送通知丢失导致成员缓存永远陈旧的问题。
+//  2. runFullSync 的 equal 短路（本地群 IDHash 与服务端一致 → afterFull 被跳过）：
+//     从本地 storage 拿所有群补跑成员同步，兜住版本日志重建后成员全量被吞的场景。
+//
+// afterSync 已处理过的变更群会由调用方传入 skip 集合跳过（afterSync 刚跑过，
+// 再跑一次只会收到空增量但多一次 HTTP 请求）。
+func (e *EntitySyncEngine) reconcileGroupMembers(ctx context.Context, afterSyncHandled map[string]struct{}) error {
 	groupIDs, err := e.stor.ListGroupIDs(e.owner)
 	if err != nil {
 		return err
 	}
 	for _, gid := range groupIDs {
-		if _, ok := versions[fmt.Sprintf(storage.EntityGroupMembersFmt, gid)]; ok {
+		if _, skip := afterSyncHandled[gid]; skip {
 			continue
 		}
 		if err := e.SyncGroupMembers(ctx, gid); err != nil {
@@ -525,6 +533,9 @@ func (e *EntitySyncEngine) reconcileGroupMembers(ctx context.Context) error {
 // SyncGroupMembers 单群成员增量同步（游标 key = groupMembers:<groupID>）
 func (e *EntitySyncEngine) SyncGroupMembers(ctx context.Context, groupID string) error {
 	entityKey := fmt.Sprintf(storage.EntityGroupMembersFmt, groupID)
+	// 服务端在成员增量响应中可附带最新群信息（群信息变更时，如成员数变化），
+	// 需在成员落库后一并刷新本地群缓存，否则群信息会长期陈旧。
+	var piggybackGroup *model.GroupInfo
 	return runIncSync(e, ctx,
 		incSyncSpec[model.GroupMemberFullInfo]{
 			key:   entityKey,
@@ -534,6 +545,7 @@ func (e *EntitySyncEngine) SyncGroupMembers(ctx context.Context, groupID string)
 				if err != nil {
 					return incMeta{}, incChanges[model.GroupMemberFullInfo]{}, err
 				}
+				piggybackGroup = inc.Group
 				return incMeta{versionID: inc.VersionID, version: inc.Version, full: inc.Full, payload: inc},
 					incChanges[model.GroupMemberFullInfo]{
 						insert: toPtrSlice(inc.Insert),
@@ -546,6 +558,12 @@ func (e *EntitySyncEngine) SyncGroupMembers(ctx context.Context, groupID string)
 			},
 			del: func(owner string, ids []string) error {
 				return e.stor.DeleteGroupMembers(owner, groupID, ids)
+			},
+			afterSync: func(ctx context.Context, ch incChanges[model.GroupMemberFullInfo]) error {
+				if piggybackGroup == nil {
+					return nil
+				}
+				return e.stor.UpsertGroups(e.owner, []*model.GroupInfo{piggybackGroup})
 			},
 		},
 		fullSyncSpec[model.GroupMemberFullInfo]{

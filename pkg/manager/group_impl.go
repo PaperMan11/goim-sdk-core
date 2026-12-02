@@ -322,6 +322,8 @@ func (m *DefaultGroupMgr) GetIncrementalGroupMembers(ctx context.Context, groupI
 	if err := m.http.Post(ctx, "/group/get_incremental_group_members", req, &resp); err != nil {
 		return nil, fmt.Errorf("get incremental group members: %w", err)
 	}
+	// 服务端响应不含 groupID（proto 无此字段），用入参回填，供事件载荷标识归属群
+	resp.GroupID = groupID
 	return &resp, nil
 }
 

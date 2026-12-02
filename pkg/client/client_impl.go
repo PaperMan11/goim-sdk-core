@@ -72,6 +72,14 @@ type DefaultClient struct {
 	entitySyncPending map[sdkSync.EntityKind]struct{} // 去抖窗口内累积的待同步实体类型
 	syncRunMu         sync.Mutex
 
+	// 通知驱动的定向群成员增量同步（去抖定时器 + 窗口内待同步群集合）
+	// 服务端某些变更（群信息/群成员资料/禁言/全员禁言等）只写 groupID 维度 changelog，
+	// 不推进 JoinGroupDID(userID) → SyncGroups 看不到变化。
+	// 这些通知的 tips 里直接带了 Group + GroupMemberVersion/ID，客户端按 groupID 定向拉一次即可。
+	groupMemberSyncMu      sync.Mutex
+	groupMemberSyncTimer   *time.Timer
+	groupMemberSyncPending map[string]struct{} // 去抖窗口内累积的待同步群 ID
+
 	// 推送缺口补拉：推送 seq 与本地游标不连续时触发一次轻量 seq 同步
 	// （seqGapPending 合并突发缺口，避免每条乱序消息起一个 goroutine；
 	//  seqGapCancel 由 mu 保护，Logout/Close 时取消）
@@ -511,18 +519,26 @@ func (c *DefaultClient) stopBackgroundSync() {
 	c.mu.Unlock()
 }
 
-// stopEntitySyncDebounce 停止通知去抖定时器并丢弃 pending 类型（Logout / 被踢 / Close）
+// stopEntitySyncDebounce 停止通知驱动的去抖定时器（实体 + 群成员定向，Logout / 被踢 / Close）
 //
 // 不停止的话，Close 关闭存储后定时器仍会触发同步，读到已关闭的数据库
 // （"sql: database is closed"，集成测试 t.Cleanup(Close) 无 Logout 的路径必现）
 func (c *DefaultClient) stopEntitySyncDebounce() {
 	c.entitySyncMu.Lock()
-	defer c.entitySyncMu.Unlock()
 	if c.entitySyncTimer != nil {
 		c.entitySyncTimer.Stop()
 		c.entitySyncTimer = nil
 	}
 	c.entitySyncPending = nil
+	c.entitySyncMu.Unlock()
+
+	c.groupMemberSyncMu.Lock()
+	if c.groupMemberSyncTimer != nil {
+		c.groupMemberSyncTimer.Stop()
+		c.groupMemberSyncTimer = nil
+	}
+	c.groupMemberSyncPending = nil
+	c.groupMemberSyncMu.Unlock()
 }
 
 // SyncState 当前数据同步状态
@@ -592,6 +608,63 @@ func (c *DefaultClient) runEntitySyncDebounced() {
 	if err := entitySync.SyncKinds(ctx, kinds...); err != nil {
 		c.logger.Warnf("client: entity resync after notification, owner=%s, kinds=%v, error=%v",
 			owner, kinds, err.Error())
+	}
+}
+
+// triggerGroupMemberSync 群定向成员增量同步（去抖窗口合并）
+//
+// 服务端对某些群变更（群信息/群成员资料/禁言/全员禁言等）只写 groupID 维度 changelog，
+// 不推进 JoinGroupDID(userID) → SyncGroups 的 join-group 增量看不到变化。
+// 但通知 tips 里直接带了 Group.GroupID + GroupMemberVersion/ID —— 客户端定向拉一次
+// SyncGroupMembers 即可让成员 + piggyback 的群信息同时刷新。
+//
+// 同一 groupID 窗口内多次通知合并为一次请求（服务端游标单调推进，幂等）。
+func (c *DefaultClient) triggerGroupMemberSync(groupID string) {
+	if groupID == "" {
+		return
+	}
+	c.groupMemberSyncMu.Lock()
+	defer c.groupMemberSyncMu.Unlock()
+	if c.groupMemberSyncPending == nil {
+		c.groupMemberSyncPending = make(map[string]struct{}, 8)
+	}
+	c.groupMemberSyncPending[groupID] = struct{}{}
+	if c.groupMemberSyncTimer != nil {
+		c.groupMemberSyncTimer.Stop()
+	}
+	c.groupMemberSyncTimer = time.AfterFunc(entitySyncDebounce, c.runGroupMemberSyncDebounced)
+}
+
+// runGroupMemberSyncDebounced 去抖窗口结束后执行定向群成员同步
+func (c *DefaultClient) runGroupMemberSyncDebounced() {
+	c.groupMemberSyncMu.Lock()
+	c.groupMemberSyncTimer = nil
+	pending := c.groupMemberSyncPending
+	c.groupMemberSyncPending = nil
+	c.groupMemberSyncMu.Unlock()
+
+	if len(pending) == 0 {
+		return
+	}
+	owner, loggedIn := c.sessionOwner()
+	if !loggedIn || owner == "" {
+		return
+	}
+
+	c.syncRunMu.Lock()
+	defer c.syncRunMu.Unlock()
+	_, loggedIn = c.sessionOwner()
+	if !loggedIn {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	engine := sdkSync.NewEntitySyncEngine(c.rel, c.group, c.conv, c.storage, owner, c.bus, c.logger)
+	for gid := range pending {
+		if err := engine.SyncGroupMembers(ctx, gid); err != nil {
+			c.logger.Warnf("client: group member resync after notification, owner=%s, groupID=%s, error=%v",
+				owner, gid, err.Error())
+		}
 	}
 }
 
@@ -1095,8 +1168,9 @@ func (c *DefaultClient) dispatchNotification(msgData *pbsdk.MsgData, mm *model.M
 		decodeTip(events.EventGroupCreated, &pbsdk.GroupCreatedTips{})
 		c.triggerEntitySync(sdkSync.KindGroup)
 	case pbconstant.GroupInfoSetNotification: // 1502
-		decodeTip(events.EventGroupInfoSet, &pbsdk.GroupInfoSetTips{})
-		c.triggerEntitySync(sdkSync.KindGroup)
+		var tips pbsdk.GroupInfoSetTips
+		decodeTip(events.EventGroupInfoSet, &tips)
+		c.triggerGroupMemberSync(tips.GetGroup().GetGroupID())
 	case pbconstant.JoinGroupApplicationNotification: // 1503
 		decodeTip(events.EventJoinGroupApplication, &pbsdk.JoinGroupApplicationTips{})
 	case pbconstant.GroupApplicationAcceptedNotification: // 1505
@@ -1123,32 +1197,41 @@ func (c *DefaultClient) dispatchNotification(msgData *pbsdk.MsgData, mm *model.M
 		decodeTip(events.EventGroupDismissed, &pbsdk.GroupDismissedTips{})
 		c.triggerEntitySync(sdkSync.KindGroup)
 	case pbconstant.GroupMemberMutedNotification: // 1512
-		decodeTip(events.EventGroupMemberMuted, &pbsdk.GroupMemberMutedTips{})
-		c.triggerEntitySync(sdkSync.KindGroup)
+		var tips pbsdk.GroupMemberMutedTips
+		decodeTip(events.EventGroupMemberMuted, &tips)
+		c.triggerGroupMemberSync(tips.GetGroup().GetGroupID())
 	case pbconstant.GroupMemberCancelMutedNotification: // 1513
-		decodeTip(events.EventGroupMemberCancelMuted, &pbsdk.GroupMemberCancelMutedTips{})
-		c.triggerEntitySync(sdkSync.KindGroup)
+		var tips pbsdk.GroupMemberCancelMutedTips
+		decodeTip(events.EventGroupMemberCancelMuted, &tips)
+		c.triggerGroupMemberSync(tips.GetGroup().GetGroupID())
 	case pbconstant.GroupMutedNotification: // 1514
-		decodeTip(events.EventGroupMuted, &pbsdk.GroupMutedTips{})
-		c.triggerEntitySync(sdkSync.KindGroup)
+		var tips pbsdk.GroupMutedTips
+		decodeTip(events.EventGroupMuted, &tips)
+		c.triggerGroupMemberSync(tips.GetGroup().GetGroupID())
 	case pbconstant.GroupCancelMutedNotification: // 1515
-		decodeTip(events.EventGroupCancelMuted, &pbsdk.GroupCancelMutedTips{})
-		c.triggerEntitySync(sdkSync.KindGroup)
+		var tips pbsdk.GroupCancelMutedTips
+		decodeTip(events.EventGroupCancelMuted, &tips)
+		c.triggerGroupMemberSync(tips.GetGroup().GetGroupID())
 	case pbconstant.GroupMemberInfoSetNotification: // 1516
-		decodeTip(events.EventGroupMemberInfoSet, &pbsdk.GroupMemberInfoSetTips{})
-		c.triggerEntitySync(sdkSync.KindGroup)
+		var tips pbsdk.GroupMemberInfoSetTips
+		decodeTip(events.EventGroupMemberInfoSet, &tips)
+		c.triggerGroupMemberSync(tips.GetGroup().GetGroupID())
 	case pbconstant.GroupMemberSetToAdminNotification: // 1517
-		decodeTip(events.EventGroupMemberSetToAdmin, &pbsdk.GroupMemberInfoSetTips{})
-		c.triggerEntitySync(sdkSync.KindGroup)
+		var tips pbsdk.GroupMemberInfoSetTips
+		decodeTip(events.EventGroupMemberSetToAdmin, &tips)
+		c.triggerGroupMemberSync(tips.GetGroup().GetGroupID())
 	case pbconstant.GroupMemberSetToOrdinaryUserNotification: // 1518
-		decodeTip(events.EventGroupMemberSetToOrdinary, &pbsdk.GroupMemberInfoSetTips{})
-		c.triggerEntitySync(sdkSync.KindGroup)
+		var tips pbsdk.GroupMemberInfoSetTips
+		decodeTip(events.EventGroupMemberSetToOrdinary, &tips)
+		c.triggerGroupMemberSync(tips.GetGroup().GetGroupID())
 	case pbconstant.GroupInfoSetAnnouncementNotification: // 1519
-		decodeTip(events.EventGroupInfoSetAnnouncement, &pbsdk.GroupInfoSetAnnouncementTips{})
-		c.triggerEntitySync(sdkSync.KindGroup)
+		var tips pbsdk.GroupInfoSetAnnouncementTips
+		decodeTip(events.EventGroupInfoSetAnnouncement, &tips)
+		c.triggerGroupMemberSync(tips.GetGroup().GetGroupID())
 	case pbconstant.GroupInfoSetNameNotification: // 1520
-		decodeTip(events.EventGroupInfoSetName, &pbsdk.GroupInfoSetNameTips{})
-		c.triggerEntitySync(sdkSync.KindGroup)
+		var tips pbsdk.GroupInfoSetNameTips
+		decodeTip(events.EventGroupInfoSetName, &tips)
+		c.triggerGroupMemberSync(tips.GetGroup().GetGroupID())
 
 	default:
 		c.logger.Warnf("dispatchNotification: unmapped contentType=%d, clientMsgID=%s",
