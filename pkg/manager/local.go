@@ -73,8 +73,8 @@ type LocalDataMgr interface {
 	// PurgeMsgs 删除本地 seq<=upToSeq 的消息并记录 floor（本机清理，不影响服务端）；
 	// 返回删除条数。floor 防止自动同步把已清理的历史重新拉回，显式历史请求不受限。
 	PurgeMsgs(conversationID string, upToSeq int64) (int64, error)
-	// ClearLocalData 清空当前 owner 的全部本地缓存（不登出）；保留 SDK meta、同步游标与登录态，
-	// 并记录各会话消息 floor，避免重连后回流。
+	// ClearLocalData 清空当前 owner 的全部本地缓存（不登出）；保留 SDK meta、登录态与
+	// 消息侧游标（msgFloor/readSeq，避免重连后回流），实体同步游标作废以便下次全量重建。
 	ClearLocalData() error
 }
 
@@ -519,7 +519,8 @@ func (m *DefaultLocalDataMgr) PurgeMsgs(conversationID string, upToSeq int64) (i
 }
 
 // ClearLocalData 清空当前 owner 本地缓存：先按会话写 floor（取同步游标与本地最新 seq 的
-// 较大者），再删除消息与实体表；seqs/versions 游标与 SDK meta 保留（不登出、不回流）。
+// 较大者），再删除消息与实体表，并作废实体同步游标（下次同步全量重建）；
+// 消息侧 floor 与 SDK meta 保留（不登出、消息不回流）。
 func (m *DefaultLocalDataMgr) ClearLocalData() error {
 	owner, err := m.owner()
 	if err != nil {
@@ -586,21 +587,47 @@ func (m *DefaultLocalDataMgr) ClearLocalData() error {
 	groupIDs, err := m.stor.ListGroupIDs(owner)
 	if err != nil {
 		errs = append(errs, fmt.Errorf("local data: clear: list group ids: %w", err))
-	} else {
-		if err := m.stor.DeleteGroups(owner, groupIDs); err != nil {
-			errs = append(errs, fmt.Errorf("local data: clear: delete groups: %w", err))
-		}
-		for _, groupID := range groupIDs {
-			ids, err := m.stor.ListGroupMemberIDs(owner, groupID)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("local data: clear: list group members %s: %w", groupID, err))
-				continue
-			}
-			if err := m.stor.DeleteGroupMembers(owner, groupID, ids); err != nil {
-				errs = append(errs, fmt.Errorf("local data: clear: delete group members %s: %w", groupID, err))
-			}
-		}
+	} else if err := m.stor.DeleteGroups(owner, groupIDs); err != nil {
+		// DeleteGroups 级联删除群成员，无需再逐个删
+		errs = append(errs, fmt.Errorf("local data: clear: delete groups: %w", err))
+	}
+
+	// 实体表已清空，同步游标必须一并作废：保留游标时下次增量只返回「新变更」，
+	// 被删的好友/群/会话无法重建（列表永久为空）；群成员更会因 DeleteGroups
+	// 级联删表而成员游标滞后，重入群时只补增量。msgFloor / readSeq 保留。
+	if err := m.resetEntityCursors(owner); err != nil {
+		errs = append(errs, fmt.Errorf("local data: clear: reset entity cursors: %w", err))
 	}
 
 	return errors.Join(errs...)
+}
+
+// resetEntityCursors 作废实体同步游标（好友/黑名单/群/会话/全部群成员），
+// 使下次同步走全量重建；消息维度游标（msgFloor/readSeq）保留。
+func (m *DefaultLocalDataMgr) resetEntityCursors(owner string) error {
+	versions, err := m.stor.ListVersions(owner)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for entity := range versions {
+		if !isEntityCursor(entity) {
+			continue
+		}
+		if err := m.stor.SetVersion(owner, entity, "", 0); err != nil {
+			errs = append(errs, fmt.Errorf("reset %s: %w", entity, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// isEntityCursor 判断游标是否属于实体维度（清空实体表后需作废）：
+// friends / blacks / joinGroups / conversations / groupMembers:<gid>。
+// msgFloor:<cid> / readSeq:<cid> 属于消息维度，不在此列。
+func isEntityCursor(entity string) bool {
+	switch entity {
+	case storage.EntityFriends, storage.EntityBlacks, storage.EntityJoinGroups, storage.EntityConversations:
+		return true
+	}
+	return strings.HasPrefix(entity, storage.EntityGroupMembersPrefix)
 }

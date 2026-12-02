@@ -439,7 +439,12 @@ func (e *EntitySyncEngine) SyncGroups(ctx context.Context) error {
 					}, nil
 			},
 			upsert: e.stor.UpsertGroups,
-			del:    e.stor.DeleteGroups,
+			del: func(owner string, groupIDs []string) error {
+				if err := e.stor.DeleteGroups(owner, groupIDs); err != nil {
+					return err
+				}
+				return e.resetGroupMemberCursors(owner, groupIDs)
+			},
 			afterSync: func(ctx context.Context, ch incChanges[model.GroupInfo]) error {
 				// 变更群逐个拉成员增量（insert 全是新群 → 全量成员；update → 带游标增量）
 				for _, g := range ch.insert {
@@ -471,7 +476,10 @@ func (e *EntitySyncEngine) SyncGroups(ctx context.Context) error {
 				return fullMeta{versionID: full.VersionID, version: full.Version, equal: full.Equal}, nil
 			},
 			clear: func(localIDs []string) error {
-				return e.stor.DeleteGroups(e.owner, localIDs) // 级联删成员
+				if err := e.stor.DeleteGroups(e.owner, localIDs); err != nil {
+					return err
+				}
+				return e.resetGroupMemberCursors(e.owner, localIDs)
 			},
 			fetchAll: func(ctx context.Context) ([]*model.GroupInfo, error) {
 				err := e.pageFetch(ctx, func(p *model.RequestPagination) (int32, int, error) {
@@ -530,9 +538,56 @@ func (e *EntitySyncEngine) reconcileGroupMembers(ctx context.Context, afterSyncH
 	return nil
 }
 
+// resetGroupMemberCursors 让指定群的成员同步游标失效（置 0），下次 SyncGroupMembers 走全量。
+//
+// DeleteGroups 会级联清空本地成员缓存，但不会清成员游标；游标若继续沿用，
+// 退群后重新入群时服务端增量只包含「自己退出 + 自己加入」两条日志，其余成员不会重拉，
+// 本地成员列表就只剩自己。因此删群时必须同时作废成员游标。
+func (e *EntitySyncEngine) resetGroupMemberCursors(owner string, groupIDs []string) error {
+	for _, gid := range groupIDs {
+		key := fmt.Sprintf(storage.EntityGroupMembersFmt, gid)
+		if err := e.stor.SetVersion(owner, key, "", 0); err != nil {
+			return fmt.Errorf("reset group %s member cursor: %w", gid, err)
+		}
+	}
+	return nil
+}
+
+// healStaleMemberCursor 修复历史脏缓存：本地成员只剩自己、但群成员数大于 1。
+//
+// 旧版本删群时未作废成员游标，退群再入群后增量只补回了申请人自己；
+// 这类本地缓存无法靠后续增量自愈，检测到后把游标置 0 强制全量。
+// 仅在「游标已推进 + 本地恰好只有自己 + 群成员数 > 1」时触发，避免正常群变更走全量。
+func (e *EntitySyncEngine) healStaleMemberCursor(groupID, entityKey string) error {
+	_, ver, err := e.stor.GetVersion(e.owner, entityKey)
+	if err != nil || ver == 0 {
+		return err
+	}
+	ids, err := e.stor.ListGroupMemberIDs(e.owner, groupID)
+	if err != nil {
+		return err
+	}
+	if len(ids) != 1 || ids[0] != e.owner {
+		return nil
+	}
+	group, err := e.stor.GetGroup(e.owner, groupID)
+	if err != nil {
+		return err
+	}
+	if group == nil || group.MemberCount <= 1 {
+		return nil
+	}
+	e.logger.Warnf("sync: stale group member cursor, force full sync, groupID=%s, localMembers=%d, memberCount=%d",
+		groupID, len(ids), group.MemberCount)
+	return e.stor.SetVersion(e.owner, entityKey, "", 0)
+}
+
 // SyncGroupMembers 单群成员增量同步（游标 key = groupMembers:<groupID>）
 func (e *EntitySyncEngine) SyncGroupMembers(ctx context.Context, groupID string) error {
 	entityKey := fmt.Sprintf(storage.EntityGroupMembersFmt, groupID)
+	if err := e.healStaleMemberCursor(groupID, entityKey); err != nil {
+		return err
+	}
 	// 服务端在成员增量响应中可附带最新群信息（群信息变更时，如成员数变化），
 	// 需在成员落库后一并刷新本地群缓存，否则群信息会长期陈旧。
 	var piggybackGroup *model.GroupInfo

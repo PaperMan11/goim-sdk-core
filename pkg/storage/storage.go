@@ -26,13 +26,14 @@ import (
 
 // 实体游标 key（GetVersion / SetVersion 的 entity 参数）
 const (
-	EntityFriends         = "friends"
-	EntityBlacks          = "blacks"
-	EntityJoinGroups      = "joinGroups"
-	EntityConversations   = "conversations"
-	EntityGroupMembersFmt = "groupMembers:%s" // 群维度游标：fmt.Sprintf(EntityGroupMembersFmt, groupID)
-	EntityMsgFloorFmt     = "msgFloor:%s"     // 本地消息清理下界：fmt.Sprintf(EntityMsgFloorFmt, conversationID)
-	EntityReadSeqFmt      = "readSeq:%s"      // 服务端/本地确认的会话已读游标：fmt.Sprintf(EntityReadSeqFmt, conversationID)
+	EntityFriends            = "friends"
+	EntityBlacks             = "blacks"
+	EntityJoinGroups         = "joinGroups"
+	EntityConversations      = "conversations"
+	EntityGroupMembersPrefix = "groupMembers:"                 // 群维度游标前缀（按前缀批量作废用）
+	EntityGroupMembersFmt    = EntityGroupMembersPrefix + "%s" // 群维度游标：fmt.Sprintf(EntityGroupMembersFmt, groupID)
+	EntityMsgFloorFmt        = "msgFloor:%s"                   // 本地消息清理下界：fmt.Sprintf(EntityMsgFloorFmt, conversationID)
+	EntityReadSeqFmt         = "readSeq:%s"                    // 服务端/本地确认的会话已读游标：fmt.Sprintf(EntityReadSeqFmt, conversationID)
 )
 
 // Storage 本地持久化接口

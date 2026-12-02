@@ -370,6 +370,14 @@ func TestLocalDataMgr_PurgeAndClear(t *testing.T) {
 	floor, _ = stor.GetMsgFloor(owner, conv1)
 	require.Equal(t, int64(10), floor)
 
+	// 清空前预置实体游标：清空实体表后必须作废（下次全量重建）
+	require.NoError(t, stor.SetVersion(owner, storage.EntityFriends, "fv", 3))
+	require.NoError(t, stor.SetVersion(owner, storage.EntityBlacks, "bv", 4))
+	require.NoError(t, stor.SetVersion(owner, storage.EntityJoinGroups, "gv", 5))
+	require.NoError(t, stor.SetVersion(owner, storage.EntityConversations, "cv", 6))
+	memberKey := fmt.Sprintf(storage.EntityGroupMembersFmt, "g1")
+	require.NoError(t, stor.SetVersion(owner, memberKey, "mv", 7))
+
 	// 清空全部：floor 取本地最新 seq（conv1=12，conv2=3），实体与消息归零，SDK meta 保留
 	require.NoError(t, m.ClearLocalData())
 
@@ -383,6 +391,17 @@ func TestLocalDataMgr_PurgeAndClear(t *testing.T) {
 	floor, err = stor.GetMsgFloor(owner, conv2)
 	require.NoError(t, err)
 	require.Equal(t, int64(3), floor)
+
+	// 实体游标作废（下次同步全量重建）；消息侧 floor 保留（历史不回流）
+	for _, key := range []string{
+		storage.EntityFriends, storage.EntityBlacks, storage.EntityJoinGroups,
+		storage.EntityConversations, memberKey,
+	} {
+		vID, ver, err := stor.GetVersion(owner, key)
+		require.NoError(t, err)
+		require.Empty(t, vID, "entity cursor %s should be reset", key)
+		require.Zero(t, ver, "entity cursor %s should be reset", key)
+	}
 
 	meta, err := stor.GetMeta("device")
 	require.NoError(t, err)

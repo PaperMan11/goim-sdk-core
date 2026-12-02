@@ -153,6 +153,7 @@ type mockGroupSource struct {
 	joinedList      []*model.GroupInfo
 	memberList      map[string][]*model.GroupMemberFullInfo
 	memberIncArg    []string // 记录调用 SyncGroupMembers 的 groupID
+	memberIncVer    []string // 记录成员增量请求携带的 versionID
 	fullJoinIDHash  []uint64
 }
 
@@ -162,6 +163,7 @@ func (m *mockGroupSource) GetIncrementalJoinGroups(ctx context.Context, userID, 
 
 func (m *mockGroupSource) GetIncrementalGroupMembers(ctx context.Context, groupID, versionID string, version uint64) (*model.IncrementalMembers, error) {
 	m.memberIncArg = append(m.memberIncArg, groupID)
+	m.memberIncVer = append(m.memberIncVer, versionID)
 	if n, ok := m.memberFailTimes[groupID]; ok && n > 0 {
 		m.memberFailTimes[groupID] = n - 1
 		return nil, errors.New("mock: member inc failed")
@@ -1487,5 +1489,86 @@ func TestEntitySync_SyncAll_Chain(t *testing.T) {
 		if err != nil || vID == "" {
 			t.Errorf("entity %s version empty (err=%v)", entity, err)
 		}
+	}
+}
+
+// TestEntitySync_GroupDeleteResetsMemberCursor 退群（群增量 Delete）时必须作废该群成员游标。
+// 否则重新入群时服务端增量只包含「自己退出 + 自己加入」，其余成员永远不会重拉，
+// 本地成员列表只剩自己。
+func TestEntitySync_GroupDeleteResetsMemberCursor(t *testing.T) {
+	stor := storage.NewMemoryStorage()
+	if err := stor.UpsertGroups(testOwner, []*model.GroupInfo{{GroupID: "g1", GroupName: "g", MemberCount: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stor.UpsertGroupMembers(testOwner, "g1", []*model.GroupMemberFullInfo{
+		{GroupID: "g1", UserID: testOwner},
+		{GroupID: "g1", UserID: "m2"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	memberKey := fmt.Sprintf(storage.EntityGroupMembersFmt, "g1")
+	if err := stor.SetVersion(testOwner, memberKey, "mv5", 5); err != nil {
+		t.Fatal(err)
+	}
+	if err := stor.SetVersion(testOwner, storage.EntityJoinGroups, "gv1", 1); err != nil {
+		t.Fatal(err)
+	}
+
+	group := &mockGroupSource{incGroups: &model.IncrementalGroups{
+		VersionID: "gv2", Version: 2, Delete: []string{"g1"},
+	}}
+	bus, _ := newTestBus(t)
+	engine := NewEntitySyncEngine(&mockRelSource{}, group, &mockConvSource{}, stor, testOwner, bus, &logger.NopLogger{})
+	if err := engine.SyncGroups(context.Background()); err != nil {
+		t.Fatalf("SyncGroups: %v", err)
+	}
+
+	if ids, _ := stor.ListGroupIDs(testOwner); len(ids) != 0 {
+		t.Fatalf("local groups = %v, want empty", ids)
+	}
+	if ms, _ := stor.ListGroupMembers(testOwner, "g1"); len(ms) != 0 {
+		t.Fatalf("local members = %+v, want empty", ms)
+	}
+	if vID, ver, _ := stor.GetVersion(testOwner, memberKey); vID != "" || ver != 0 {
+		t.Fatalf("groupMembers:g1 cursor = %s/%d, want empty/0", vID, ver)
+	}
+}
+
+// TestEntitySync_HealStaleMemberCursor 本地成员只剩自己但群成员数 > 1 时，
+// 必须作废游标强制全量，修复历史「退群再入群后成员只剩自己」的脏缓存。
+func TestEntitySync_HealStaleMemberCursor(t *testing.T) {
+	stor := storage.NewMemoryStorage()
+	if err := stor.UpsertGroups(testOwner, []*model.GroupInfo{{GroupID: "g1", GroupName: "g", MemberCount: 3}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stor.UpsertGroupMembers(testOwner, "g1", []*model.GroupMemberFullInfo{
+		{GroupID: "g1", UserID: testOwner},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	memberKey := fmt.Sprintf(storage.EntityGroupMembersFmt, "g1")
+	if err := stor.SetVersion(testOwner, memberKey, "mv7", 7); err != nil {
+		t.Fatal(err)
+	}
+
+	group := &mockGroupSource{incMembers: map[string]*model.IncrementalMembers{
+		"g1": {VersionID: "mv8", Version: 8, GroupID: "g1",
+			Insert: []model.GroupMemberFullInfo{
+				{GroupID: "g1", UserID: testOwner},
+				{GroupID: "g1", UserID: "m2"},
+				{GroupID: "g1", UserID: "m3"},
+			}},
+	}}
+	bus, _ := newTestBus(t)
+	engine := NewEntitySyncEngine(&mockRelSource{}, group, &mockConvSource{}, stor, testOwner, bus, &logger.NopLogger{})
+	if err := engine.SyncGroupMembers(context.Background(), "g1"); err != nil {
+		t.Fatalf("SyncGroupMembers: %v", err)
+	}
+
+	if len(group.memberIncVer) != 1 || group.memberIncVer[0] != "" {
+		t.Fatalf("member inc versionID = %v, want [\"\"]（应作废游标走全量）", group.memberIncVer)
+	}
+	if ms, _ := stor.ListGroupMembers(testOwner, "g1"); len(ms) != 3 {
+		t.Fatalf("local members = %d, want 3", len(ms))
 	}
 }

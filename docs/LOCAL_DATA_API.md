@@ -101,7 +101,7 @@ Local() manager.LocalDataMgr   // 本地数据能力（只读缓存 + 本地维�
 |---|---|---|
 | `Stats()` | `*model.LocalDataStats` | 各类实体条数（会话/消息/好友/黑名单/群/成员） |
 | `PurgeMsgs(convID string, upToSeq int64)` | `int64` | 删除本地 `seq <= upToSeq` 的消息并记录 floor；返回删除条数 |
-| `ClearLocalData()` | `error` | 清空当前 owner 全部本地数据（不登出） |
+| `ClearLocalData()` | `error` | 清空当前 owner 全部本地数据（不登出），并作废实体同步游标以便下次全量重建 |
 
 > 清空/删除服务端历史依旧走 `Msg.ClearMsgs` 远程接口；`PurgeMsgs` 只处理本机缓存。
 
@@ -145,7 +145,9 @@ type MsgPage struct {
 - 新增 per-owner 元数据 `msgFloor:<convID>`（复用 `versions` 表，`entity=msgFloor:<convID>`，`version=floor`）
 - `SeqSyncEngine` 计算 gap 起点时：`start = max(localMax, msgFloor)`；全量回填下界同理
 - `GetHistoryMsgs` 是**显式用户请求**，不受 floor 限制（用户主动翻看历史仍能拉到）
-- `ClearLocalData` 等价于对全部会话 `PurgeMsgs(convID, localMax)` + 清空实体表
+- `ClearLocalData` 等价于对全部会话 `PurgeMsgs(convID, localMax)` + 清空实体表 + 作废实体同步游标
+  （`friends`/`blacks`/`joinGroups`/`conversations`/`groupMembers:<gid>` 置空，下次同步全量重建；
+  `msgFloor`/`readSeq` 保留，消息历史不回流）
 
 ## 6. Storage 扩展清单
 
