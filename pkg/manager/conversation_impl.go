@@ -3,7 +3,6 @@ package manager
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/PaperMan11/goim-sdk-core/pkg/logger"
 	"github.com/PaperMan11/goim-sdk-core/pkg/model"
@@ -11,16 +10,9 @@ import (
 	"github.com/PaperMan11/goim-sdk-core/pkg/utils/eventbus"
 )
 
-// NotificationConversationIDPrefix 历史遗留的通知会话前缀：早期服务端把系统通知
-// （ContentType>=1000）投递到 n_<userA>_<userB> 独立通知会话。现在推送信封与落库
-// 已统一使用聊天视角会话 ID，n_ 仅用于兼容旧服务端/旧数据；
-// 这类会话不在 SeqSync 游标体系内、对宿主无业务意义（测试计划 R13），
-// 列表与同步入口统一过滤，不暴露给宿主；显式点名查询（GetConversation 等）不拦截
-const NotificationConversationIDPrefix = "n_"
-
-// IsNotificationConversation 是否通知会话（R13）
+// IsNotificationConversation 是否通知会话（R13）：n_（历史遗留）与 sn_（当前每用户收件箱）
 func IsNotificationConversation(conversationID string) bool {
-	return strings.HasPrefix(conversationID, NotificationConversationIDPrefix)
+	return model.IsNotificationConversation(conversationID)
 }
 
 // filterNotificationConvs 剔除通知会话（同步增量/批量查询出口）

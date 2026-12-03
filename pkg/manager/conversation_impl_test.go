@@ -35,6 +35,8 @@ func newConvSrv(t *testing.T, path string, data interface{}) *DefaultConvMgr {
 
 func TestIsNotificationConversation(t *testing.T) {
 	require.True(t, IsNotificationConversation("n_a_b"))
+	// 当前服务端每用户通知收件箱 sn_<userID>
+	require.True(t, IsNotificationConversation("sn_5"))
 	require.False(t, IsNotificationConversation("si_a_b"))
 	require.False(t, IsNotificationConversation("sg_1"))
 }

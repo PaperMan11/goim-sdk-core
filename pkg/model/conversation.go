@@ -1,5 +1,25 @@
 package model
 
+import "strings"
+
+// NotificationConversationIDPrefixes 通知会话（系统通知收件箱）前缀：
+//   - n_  历史遗留：早期服务端把系统通知投递到 n_<userA>_<userB> 独立通知会话；
+//   - sn_ 当前服务端"每用户通知收件箱" sn_<recvID>。
+//
+// 这类会话不属于业务会话：不进入会话列表、未读统计与摘要维护。服务端也已不再把
+// sn_ 写入用户会话列表，客户端按前缀过滤，避免历史残留数据形成"污染会话"。
+var NotificationConversationIDPrefixes = []string{"n_", "sn_"}
+
+// IsNotificationConversation 判断会话 ID 是否为通知会话
+func IsNotificationConversation(conversationID string) bool {
+	for _, prefix := range NotificationConversationIDPrefixes {
+		if strings.HasPrefix(conversationID, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // ChatConversationID 由消息构造业务会话 ID，对齐服务端 msgprocessor.GetConversationIDByMsg：
 //   - 单聊 si_<较小 ID>_<较大 ID>
 //   - 写扩散群 g_<groupID>

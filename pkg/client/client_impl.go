@@ -1369,6 +1369,11 @@ func (c *DefaultClient) applyConversationSummary(msg *model.MsgData, conversatio
 	if owner == "" || conversationID == "" {
 		return
 	}
+	// 通知收件箱（sn_/n_）不是业务会话：不创建/更新本地会话，也不发会话变更事件，
+	// 否则系统通知会在宿主会话列表里形成一条"污染会话"（消息仍落本地消息缓存）。
+	if manager.IsNotificationConversation(conversationID) {
+		return
+	}
 
 	if msg == nil {
 		// 撤回/删除：按本地最新消息重算（refreshSummary 内部加锁）
