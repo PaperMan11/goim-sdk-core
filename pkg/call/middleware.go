@@ -10,9 +10,12 @@ import (
 // 登录态校验白名单：未登录也允许调用的方法
 //
 //	登录 / 注册 / token 类 + Status / SyncState（只读状态查询，UI 启动即可能调）
+//	+ Logout（生命周期方法：biz 登出会先踢线，dispatcher 登录态随即失效，
+//	若拦在这里 Client.Logout 的断连/停同步/清数据将永远执行不到）
 var authBypassMethods = map[string]struct{}{
 	"Login":                 {},
 	"LoginWithToken":        {},
+	"Logout":                {},
 	"Status":                {},
 	"SyncState":             {},
 	"UserMgr.Register":      {},
