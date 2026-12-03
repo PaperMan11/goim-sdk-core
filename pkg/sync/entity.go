@@ -585,9 +585,9 @@ func (e *EntitySyncEngine) healStaleMemberCursor(groupID, entityKey string) erro
 // SyncGroupMembers 单群成员增量同步（游标 key = groupMembers:<groupID>）
 func (e *EntitySyncEngine) SyncGroupMembers(ctx context.Context, groupID string) error {
 	entityKey := fmt.Sprintf(storage.EntityGroupMembersFmt, groupID)
-	if err := e.healStaleMemberCursor(groupID, entityKey); err != nil {
-		return err
-	}
+	// if err := e.healStaleMemberCursor(groupID, entityKey); err != nil {
+	// 	return err
+	// }
 	// 服务端在成员增量响应中可附带最新群信息（群信息变更时，如成员数变化），
 	// 需在成员落库后一并刷新本地群缓存，否则群信息会长期陈旧。
 	var piggybackGroup *model.GroupInfo
