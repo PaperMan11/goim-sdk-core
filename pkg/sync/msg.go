@@ -182,9 +182,9 @@ func (e *SeqSyncEngine) Sync(ctx context.Context) error {
 			}
 			pr := result[convID]
 			if pr == nil || len(pr.Msgs) == 0 {
-				// 服务端无更多消息（seq 空洞或瞬时异常）：游标停在已收到的最大 seq，
-				// 缺口留待下次同步重试（幂等）
-				break
+				// 这一批无更多消息，继续下一批
+				next = end + 1
+				continue
 			}
 			if err := e.stor.UpsertMsgs(e.owner, storableMsgs(pr.Msgs)); err != nil {
 				errs = append(errs, fmt.Errorf("sync: upsert msgs %s: %w", convID, err))

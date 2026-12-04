@@ -86,16 +86,20 @@ func SummaryInfoFromMsg(m *MsgData) *MsgInfo {
 
 // Conversation 会话完整信息（字段与 JSON tag 对齐服务端 conversation.Conversation）// 带「SDK 本地」标注的字段为客户端缓存扩展，服务端不返回
 type Conversation struct {
-	OwnerUserID           string `json:"ownerUserID,omitempty"`
-	ConversationID        string `json:"conversationID,omitempty"`
-	RecvMsgOpt            int32  `json:"recvMsgOpt,omitempty"`
-	ConversationType      int32  `json:"conversationType,omitempty"` // SessionTypeC2C / SessionTypeGroup
-	UserID                string `json:"userID,omitempty"`           // 对方用户ID（单聊）
-	GroupID               string `json:"groupID,omitempty"`          // 群组ID（群聊）
-	IsPinned              bool   `json:"isPinned,omitempty"`
-	AttachedInfo          string `json:"attachedInfo,omitempty"`
-	IsPrivateChat         bool   `json:"isPrivateChat,omitempty"`
-	GroupAtType           int32  `json:"groupAtType,omitempty"`
+	OwnerUserID      string `json:"ownerUserID,omitempty"`
+	ConversationID   string `json:"conversationID,omitempty"`
+	RecvMsgOpt       int32  `json:"recvMsgOpt,omitempty"`
+	ConversationType int32  `json:"conversationType,omitempty"` // SessionTypeC2C / SessionTypeGroup
+	UserID           string `json:"userID,omitempty"`           // 对方用户ID（单聊）
+	GroupID          string `json:"groupID,omitempty"`          // 群组ID（群聊）
+	IsPinned         bool   `json:"isPinned,omitempty"`
+	AttachedInfo     string `json:"attachedInfo,omitempty"`
+	IsPrivateChat    bool   `json:"isPrivateChat,omitempty"`
+	GroupAtType      int32  `json:"groupAtType,omitempty"`
+	// GroupStatus 群会话状态（对齐服务端 conversation.GroupStatus）：
+	// 退群/被踢/群解散后服务端保留会话为只读历史，宿主据此渲染"已退出/群已解散"，
+	// 无需解析扩展字段。
+	GroupStatus           int32  `json:"groupStatus,omitempty"`
 	Ex                    string `json:"ex,omitempty"`
 	BurnDuration          int32  `json:"burnDuration,omitempty"`
 	MinSeq                int64  `json:"minSeq,omitempty"`
@@ -111,12 +115,34 @@ type Conversation struct {
 	MsgInfo           *MsgInfo `json:"msgInfo,omitempty"`
 }
 
+// 群会话状态（对齐服务端 conversation.GroupStatus）
+const (
+	ConversationGroupStatusNormal    int32 = 0 // 正常在群
+	ConversationGroupStatusQuit      int32 = 1 // 已退出/被踢出群，会话只读
+	ConversationGroupStatusDismissed int32 = 2 // 群已解散，会话只读
+)
+
 // PeerID 对端标识：单聊返回 userID，群聊返回 groupID
 func (c *Conversation) PeerID() string {
 	if c.ConversationType == SessionTypeGroup {
 		return c.GroupID
 	}
 	return c.UserID
+}
+
+// IsGroupQuit 是否为"已退出/被踢出群"的只读历史会话
+func (c *Conversation) IsGroupQuit() bool {
+	return c != nil && c.GroupStatus == ConversationGroupStatusQuit
+}
+
+// IsGroupDismissed 是否为"群已解散"的只读历史会话
+func (c *Conversation) IsGroupDismissed() bool {
+	return c != nil && c.GroupStatus == ConversationGroupStatusDismissed
+}
+
+// IsReadOnlyGroup 群会话是否已不可发送消息（已退群或群已解散），宿主据此禁用输入框
+func (c *Conversation) IsReadOnlyGroup() bool {
+	return c.IsGroupQuit() || c.IsGroupDismissed()
 }
 
 // MsgInfo 会话最新消息摘要（字段与 JSON tag 对齐服务端 conversation.MsgInfo）
