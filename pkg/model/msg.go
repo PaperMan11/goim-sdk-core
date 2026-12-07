@@ -31,15 +31,15 @@ func IsStorablePushMsg(m *MsgData) bool {
 
 // IsUnreadCount 消息是否计入本地未读数。
 //
-// 服务端在 Options["unreadCount"] 显式置 false 的消息不计未读：撤回（111）、已读回执、
-// 正在输入等由 processMsgOptions 关闭该开关，会话变更类通知也不携带 true。
-// 缺省（无该键）按计入处理，与无 Options 的旧数据/老服务端保持一致。
+// 协议约定 Options["unreadCount"] 为 true 表示「不计入未读」：撤回（111）、已读回执、
+// 正在输入等由 processMsgOptions 置 true，普通消息与需要提醒的通知由服务端置 false。
+// 键缺省（无 Options 的旧数据/老服务端）按计入处理。
 func IsUnreadCount(m *MsgData) bool {
 	if m == nil {
 		return false
 	}
 	if v, ok := m.Options[pbconstant.IsUnreadCount]; ok {
-		return v
+		return !v
 	}
 	return true
 }
