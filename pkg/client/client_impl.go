@@ -1005,7 +1005,11 @@ func (c *DefaultClient) handleMessagePush(resp *transport.Response) {
 			c.persistPushMsg(mm)
 		}
 		c.advancePushSeq(mm)
-		c.applyConversationSummary(mm, convID)
+		// conversationUpdate=false 的实时信号（如 typing 113）不改写会话摘要：
+		// 否则预览会被替换为信号内容、会话被顶到最前，协议 options 形同虚设
+		if model.IsConversationUpdate(mm) {
+			c.applyConversationSummary(mm, convID)
+		}
 		c.bus.Publish(events.EventNewMsg, events.Event{
 			Type:       events.EventNewMsg,
 			Payload:    mm,
@@ -1342,6 +1346,11 @@ func (c *DefaultClient) triggerSeqGapSync(owner string) {
 // 后续会话增量同步 upsert 时会保留该本地摘要，不会被服务端空摘要覆盖。
 func (c *DefaultClient) applySentConversationSummary(msg *model.MsgData, resp *model.SendMsgResp) {
 	if msg == nil {
+		return
+	}
+	// conversationUpdate=false 的实时信号（如 typing 113）不维护发送者本地会话摘要：
+	// 否则发送者的会话列表预览会被信号内容改写、会话被顶到最前
+	if !model.IsConversationUpdate(msg) {
 		return
 	}
 	conversationID := model.ChatConversationID(msg.SessionType, msg.SendID, msg.RecvID, msg.GroupID)

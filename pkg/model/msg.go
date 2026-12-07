@@ -44,6 +44,21 @@ func IsUnreadCount(m *MsgData) bool {
 	return true
 }
 
+// IsConversationUpdate 消息是否更新本地会话摘要（预览与排序）。
+//
+// 协议约定 Options["conversationUpdate"] 缺省为更新；正在输入（113）等实时信号为
+// false，不应改写会话列表预览，也不应把会话顶到最前。
+// 键缺省（无 Options 的旧数据/老服务端）按更新处理。
+func IsConversationUpdate(m *MsgData) bool {
+	if m == nil {
+		return true
+	}
+	if v, ok := m.Options[pbconstant.IsConversationUpdate]; ok {
+		return v
+	}
+	return true
+}
+
 // MsgData 完整消息数据（字段与 JSON tag 对齐服务端 sdkws.MsgData）
 type MsgData struct {
 	SendID           string `json:"sendID,omitempty"`
