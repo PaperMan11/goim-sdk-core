@@ -266,8 +266,10 @@ func (m *DefaultLocalDataMgr) unreadCountFor(owner, conversationID string, conv 
 		}
 	}
 	for _, mm := range msgs {
-		// 未读条件：seq 超过已读上限、未撤回、且不是自己发送的消息
-		if mm != nil && mm.Seq > hasReadSeq && mm.Status != model.MsgStatusRevoked && mm.SendID != owner {
+		// 未读条件：seq 超过已读上限、未撤回、不是自己发送的消息，且服务端未在
+		// Options["unreadCount"] 标记为不计未读（撤回/已读回执/正在输入等）
+		if mm != nil && mm.Seq > hasReadSeq && mm.Status != model.MsgStatusRevoked &&
+			mm.SendID != owner && model.IsUnreadCount(mm) {
 			unread++
 		}
 	}
